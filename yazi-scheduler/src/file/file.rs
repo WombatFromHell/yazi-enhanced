@@ -1,20 +1,24 @@
 use std::mem;
 
 use anyhow::{Result, anyhow, bail};
+use hashbrown::HashSet;
+use parking_lot::RwLock;
 use tokio::{io::{self, ErrorKind::NotFound}, sync::mpsc};
 use yazi_dds::Pump;
 use yazi_fs::{Cwd, FsUrl, engine::{Engine, local::Local}, ok_or_not_found, stat::Stat};
-use yazi_macro::{ok_or_not_found, warn};
-use yazi_shared::url::{AsUrl, UrlBuf};
+use yazi_macro::{defer, ok_or_not_found, warn};
+use yazi_shared::{id::Id, url::{AsUrl, UrlBuf}};
 use yazi_shim::io::ErrorExt;
 use yazi_vfs::{Stamp, VfsStat, engine::{self, Successor}, unique_file_with};
 
 use super::{FileInCopy, FileInDelete, FileInHardlink, FileInLink, FileInTrash};
 use crate::{LOW, NORMAL, TaskOp, TaskOps, TasksProxy, ctx, ctx_or_not_found, file::{FileIn, FileInDownload, FileInMove, FileInUpload, FileOutCopy, FileOutCopyDo, FileOutDelete, FileOutDownload, FileOutDownloadDo, FileOutHardlink, FileOutHardlinkDo, FileOutLink, FileOutMove, FileOutMoveDo, FileOutTrash, FileOutUpload, FileOutUploadDo, Traverse}, hook::{HookInOutCopy, HookInOutHardlink, HookInOutLink, HookInOutMove}};
 
-pub(crate) struct File {
+pub struct File {
 	ops: TaskOps,
 	tx:  async_priority_channel::Sender<FileIn, u8>,
+
+	pub writing: RwLock<HashSet<UrlBuf>>,
 }
 
 impl File {
@@ -22,7 +26,7 @@ impl File {
 		ops: &mpsc::UnboundedSender<TaskOp>,
 		tx: async_priority_channel::Sender<FileIn, u8>,
 	) -> Self {
-		Self { ops: ops.into(), tx }
+		Self { ops: ops.into(), tx, writing: Default::default() }
 	}
 
 	pub(crate) async fn copy(&self, mut task: FileInCopy) -> Result<(), FileOutCopy> {
@@ -71,6 +75,9 @@ impl File {
 
 	pub(crate) async fn copy_do(&self, task: FileInCopy) -> Result<(), FileOutCopyDo> {
 		let stat = task.stat.unwrap();
+
+		self.writing.write().insert(task.to.clone());
+		defer!(self.written(task.id, &task.to));
 
 		let rx = ctx!(task, engine::copy(&task.from, &task.to, stat, true).await)?;
 		match rx.total_with(|n| self.ops.out(task.id, FileOutCopyDo::Adv(n))).await {
@@ -143,6 +150,9 @@ impl File {
 
 	pub(crate) async fn move_do(&self, task: FileInMove) -> Result<(), FileOutMoveDo> {
 		let stat = task.stat.unwrap();
+
+		self.writing.write().insert(task.to.clone());
+		defer!(self.written(task.id, &task.to));
 
 		let rx = ctx!(task, engine::r#move(&task.from, &task.to, stat, task.follow).await)?;
 		ctx_or_not_found!(task, rx.total_with(|n| self.ops.out(task.id, FileOutMoveDo::Adv(n))).await);
@@ -440,6 +450,12 @@ impl File {
 		ctx!(task, Stamp::write(stat, task.target.as_url()).await)?;
 
 		Ok(self.ops.out(task.id, FileOutUploadDo::Succ(task.top.then_some(task.target))))
+	}
+
+	// Report the finished file, so the fetchers and preloaders skipped while it was being written run once
+	fn written(&self, id: Id, to: &UrlBuf) {
+		self.writing.write().remove(to);
+		TasksProxy::update_succeed(id, [to], false);
 	}
 }
 
