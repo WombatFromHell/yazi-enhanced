@@ -83,10 +83,13 @@ impl Mover {
 		} else if stat.is_dir() {
 			return Err(ErrorKind::IsADirectory.into());
 		} else {
-			// CopyDone (move delete-leg): the copy leg already completed; retry deletes only.
+			// CopyDone (move delete-leg): the copy leg already completed; a retry deletes
+			// only — but only while the destination still holds the source content.
 			let dst_len = fs::metadata(&self.to).map(|m| m.len()).ok();
 			let sig = sig_from_stat(&stat);
-			if resume::copy_done(resume::load().get(&key), sig, dst_len) {
+			if resume::copy_done(resume::load().get(&key), sig, dst_len)
+				&& probe_copy_done(&self.from, &self.to, stat.len)
+			{
 				stat.len
 			} else {
 				let remaining =
@@ -97,10 +100,13 @@ impl Mover {
 		};
 
 		self.tx.ensure_open()?;
-		if lstat.is_dir_like() {
-			fs::remove_dir(&self.from)?;
-		} else {
-			fs::remove_file(&self.from)?;
+		let removed =
+			if lstat.is_dir_like() { fs::remove_dir(&self.from) } else { fs::remove_file(&self.from) };
+		if let Err(e) = removed {
+			// The source is already gone: with the copy in place the move is done.
+			if e.kind() != ErrorKind::NotFound {
+				return Err(e);
+			}
 		}
 
 		resume::copy_done_clear(&key);
@@ -174,6 +180,15 @@ impl Mover {
 	}
 }
 
+/// CopyDone guard: the destination must still hold the source content — a same-length
+/// rewrite that the (len, mtime) signature cannot see forces a full copy.
+fn probe_copy_done(from: &Path, to: &Path, len: u64) -> bool {
+	let (Ok(mut src), Ok(mut dst)) = (fs::File::open(from), fs::File::open(to)) else {
+		return false;
+	};
+	resume::probe(&mut src, &mut dst, &resume::windows(len))
+}
+
 #[cfg(test)]
 mod tests {
 	use std::sync::atomic::Ordering;
@@ -183,8 +198,9 @@ mod tests {
 	use super::*;
 	use crate::test_util::{GUARD, test_dir};
 
-	// I7: CopyDone record — the move retries the delete only, never re-transfers;
-	// a stale record (source changed) falls back to a full copy.
+	// I7: CopyDone record — a re-issued move deletes only while the destination still
+	// holds the source content; a same-length rewrite (caught by the probe) or a stale
+	// signature forces a full copy.
 	#[test]
 	fn move_copy_done_retries_delete_only() {
 		let _guard = GUARD.lock();
@@ -192,21 +208,33 @@ mod tests {
 
 		let dir = test_dir("move-copy-done");
 		let (src, dst) = (dir.join("src"), dir.join("dst"));
-		std::fs::write(&src, b"payload").unwrap();
-		// Same length, different content: a re-copy would overwrite it, delete-only keeps it.
-		std::fs::write(&dst, b"XXXXXXX").unwrap();
-
 		let key = UrlBuf::from(dst.clone()).to_string();
+
+		// Matching content: delete only, no re-transfer.
+		std::fs::write(&src, b"payload").unwrap();
+		std::fs::write(&dst, b"payload").unwrap();
 		let sig = crate::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap());
 		crate::resume::copy_done_write(&key, sig);
-
 		let lstat = Stat::new("src", std::fs::symlink_metadata(&src).unwrap());
 		let result = Mover::new(&src, &dst, Attrs::default(), false).fallback(lstat, None);
 
 		assert!(result.is_ok(), "{result:?}");
 		assert!(!src.exists(), "source deleted");
-		assert_eq!(std::fs::read(&dst).unwrap(), b"XXXXXXX", "no re-transfer");
+		assert_eq!(std::fs::read(&dst).unwrap(), b"payload", "no re-transfer");
 		assert!(crate::resume::load().get(&key).is_none(), "record cleared after delete");
+
+		// Same length, different content: the probe catches it and re-copies.
+		std::fs::write(&src, b"payload").unwrap();
+		std::fs::write(&dst, b"XXXXXXX").unwrap();
+		let sig = crate::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap());
+		crate::resume::copy_done_write(&key, sig);
+		let lstat = Stat::new("src", std::fs::symlink_metadata(&src).unwrap());
+		let result = Mover::new(&src, &dst, Attrs::default(), false).fallback(lstat, None);
+
+		assert!(result.is_ok(), "{result:?}");
+		assert_eq!(std::fs::read(&dst).unwrap(), b"payload", "probe mismatch -> full copy");
+		assert!(!src.exists());
+		assert!(crate::resume::load().get(&key).is_none());
 
 		// Stale record (source changed since): full copy instead.
 		std::fs::write(&src, b"payload2").unwrap();

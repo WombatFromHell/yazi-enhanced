@@ -78,7 +78,13 @@ impl Store {
 
 	pub fn load(&self) -> HashMap<String, Record> {
 		let Ok(data) = fs::read_to_string(&self.path) else { return HashMap::new() };
-		data.lines().filter_map(Record::deserialize).map(|r| (r.to.clone(), r)).collect()
+		let now = now_secs();
+		data
+			.lines()
+			.filter_map(Record::deserialize)
+			.filter(|r| now.saturating_sub(r.ts) < TTL_SECS)
+			.map(|r| (r.to.clone(), r))
+			.collect()
 	}
 
 	pub fn save(&self, records: &HashMap<String, Record>) -> io::Result<()> {
@@ -110,13 +116,6 @@ impl Store {
 			return Ok(());
 		}
 		self.save(&records)
-	}
-
-	pub fn prune(&self) {
-		let mut records = self.load();
-		let now = now_secs();
-		records.retain(|_, r| now.saturating_sub(r.ts) < TTL_SECS);
-		let _ = self.save(&records);
 	}
 }
 
@@ -180,7 +179,7 @@ pub fn copy_done_write(to: &str, src_sig: (u64, i64)) {
 	let _ = put(to, Record {
 		to:        to.to_owned(),
 		part_url:  None,
-		offset:    src_sig.0,
+		offset:    0,
 		bitmap:    None,
 		src_len:   src_sig.0,
 		src_mtime: src_sig.1,
@@ -225,6 +224,44 @@ pub fn probe(
 			&& part.read_exact(&mut b).is_ok()
 			&& a == b
 	})
+}
+
+/// Async twin of `probe` for engine handles (the vfs movers).
+pub async fn probe_async(
+	src: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+	part: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+	windows: &[(u64, u64)],
+) -> bool {
+	use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+	for &(off, len) in windows {
+		let len = (len as usize).min(PROBE_WINDOW as usize);
+		if len == 0 {
+			continue;
+		}
+
+		let mut a = vec![0; len];
+		let mut b = vec![0; len];
+		if !(src.seek(tokio::io::SeekFrom::Start(off)).await.is_ok()
+			&& part.seek(tokio::io::SeekFrom::Start(off)).await.is_ok()
+			&& src.read_exact(&mut a).await.is_ok()
+			&& part.read_exact(&mut b).await.is_ok()
+			&& a == b)
+		{
+			return false;
+		}
+	}
+	true
+}
+
+/// Probe windows for a file of `len` bytes: a head window and, when it exceeds one
+/// window, the tail just before the end.
+pub fn windows(len: u64) -> Vec<(u64, u64)> {
+	let mut w = vec![(0, PROBE_WINDOW.min(len))];
+	if len > PROBE_WINDOW {
+		w.push((len - PROBE_WINDOW, PROBE_WINDOW));
+	}
+	w
 }
 
 pub const PROBE_WINDOW: u64 = 4096;
@@ -370,10 +407,11 @@ mod tests {
 		assert!(!dir.0.join("resume.tmp").exists());
 	}
 
-	// T3: TTL prune drops stale records, keeps fresh ones.
+	// T3: TTL is enforced on load — stale records are never handed out, and the next
+	// put/save rewrites them away.
 	#[test]
-	fn store_prune_ttl() {
-		let dir = TempDir::new("prune");
+	fn store_ttl_on_load() {
+		let dir = TempDir::new("ttl");
 		let store = Store::at(dir.0.join("resume"));
 
 		let now = now_secs();
@@ -382,10 +420,34 @@ mod tests {
 		records.insert("fresh".to_owned(), record("fresh", now));
 		store.save(&records).unwrap();
 
-		store.prune();
 		let loaded = store.load();
 		assert!(!loaded.contains_key("old"));
 		assert!(loaded.contains_key("fresh"));
+
+		store.put("k", record("k", now)).unwrap();
+		assert!(!store.load().contains_key("old"), "rewrite drops the expired record");
+	}
+
+	// T5: async probe — match and a 1-byte diff, mirroring the sync probe.
+	#[tokio::test]
+	async fn probe_async_windows() {
+		let dir = TempDir::new("probe-async");
+		let (src, part) = (dir.0.join("src"), dir.0.join("part"));
+		let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+		std::fs::write(&src, &data).unwrap();
+
+		let mut s = tokio::fs::File::open(&src).await.unwrap();
+		let mut p = tokio::fs::File::open(&src).await.unwrap();
+		assert!(super::probe_async(&mut s, &mut p, &windows(8192)).await);
+
+		std::fs::write(&part, &data).unwrap();
+		let mut part_file = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+		part_file.seek(std::io::SeekFrom::Start(8191)).unwrap();
+		part_file.write_all(&[0u8]).unwrap();
+		drop(part_file);
+		let mut s = tokio::fs::File::open(&src).await.unwrap();
+		let mut p = tokio::fs::File::open(&part).await.unwrap();
+		assert!(!super::probe_async(&mut s, &mut p, &windows(8192)).await, "tail-window diff caught");
 	}
 
 	// T5: content probe — match; 1-byte diffs in each window; short file; empty windows.

@@ -196,7 +196,7 @@ mod tests {
 			}
 			std::thread::sleep(Duration::from_millis(2));
 		}
-		let part_len = part.expect("copy never started");
+		part.expect("copy never started");
 		drop(rx);
 
 		let result = handle.join().unwrap();

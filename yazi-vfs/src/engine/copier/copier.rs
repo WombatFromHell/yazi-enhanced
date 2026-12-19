@@ -164,16 +164,18 @@ where
 			return None;
 		}
 
-		// Seed the bitmap and pre-report the chunks that will be skipped.
-		*self.bitmap.lock() = record.bitmap.clone().unwrap_or_default();
-		let skipped: u64 = (0..record.src_len.div_ceil(PER_CHUNK))
-			.filter(|i| self.is_marked(*i))
-			.map(|i| PER_CHUNK.min(record.src_len - i * PER_CHUNK))
-			.sum();
-		self.advance(skipped);
-
 		match Successor::adopt(&part).await {
-			Ok(successor) => Some(successor),
+			// Seed only once the part is adopted: a failed adoption must not leave marked
+			// chunks behind for the fresh copy to skip (that would leave zero-filled holes).
+			Ok(successor) => {
+				*self.bitmap.lock() = record.bitmap.clone().unwrap_or_default();
+				let skipped: u64 = (0..record.src_len.div_ceil(PER_CHUNK))
+					.filter(|i| self.is_marked(*i))
+					.map(|i| PER_CHUNK.min(record.src_len - i * PER_CHUNK))
+					.sum();
+				self.advance(skipped);
+				Some(successor)
+			}
 			Err(_) => {
 				Self::discard(&key, record).await;
 				None
@@ -364,7 +366,7 @@ where
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::atomic::Ordering, time::Duration};
+	use std::{os::unix::fs::PermissionsExt, sync::atomic::Ordering, time::Duration};
 
 	use tokio::io::AsyncWriteExt;
 	use yazi_fs::engine::Attrs;
@@ -544,6 +546,49 @@ mod tests {
 		}
 		assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "guard removed the temp");
 		assert!(yazi_fs::resume::load().is_empty());
+	}
+
+	// I1b: a part that cannot be adopted (stat passes, open-for-write fails) must not
+	// leak its seeded marks into the fresh copy — that would leave zero-filled holes.
+	#[tokio::test]
+	async fn resume_adopt_failure_copies_fresh() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("adopt-fail");
+		let len = 2 * 8 * 1024 * 1024;
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		let data = payload(len);
+		std::fs::write(&src, &data).unwrap();
+
+		let part = dir.join(".part");
+		std::fs::write(&part, &data).unwrap();
+		// stat still succeeds; opening it for write fails (mode 000).
+		std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+		let src_mtime = yazi_fs::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap()).1;
+		let key = url(&dst).to_string();
+		yazi_fs::resume::put(&key, yazi_fs::resume::Record {
+			to: key.clone(),
+			part_url: Some(url(&part).to_string()),
+			offset: 0,
+			bitmap: Some(vec![0b01]), // chunk 0 marked — must not survive the failed adoption
+			src_len: len,
+			src_mtime,
+			ts: yazi_fs::resume::now_secs(),
+			done: false,
+		})
+		.unwrap();
+
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false)
+			.total()
+			.await
+			.unwrap();
+		assert_eq!(total, len);
+		assert_eq!(std::fs::read(&dst).unwrap(), data, "fresh copy is complete, no holes");
+		assert!(yazi_fs::resume::load().is_empty());
+
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
 	}
 
 	// I3: the deterministic temp is reused across attempts (open-or-create, no truncate).

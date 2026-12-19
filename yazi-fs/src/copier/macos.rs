@@ -6,7 +6,7 @@ use super::{Copier, Copystate, Decmpfs};
 
 impl Copier {
 	pub(super) fn copy(&mut self) -> io::Result<()> {
-		let mut src = self.open_src()?;
+		let src = self.open_src()?;
 		let src_meta = Self::file_meta(&src)?;
 
 		if self.try_clone(&src, &src_meta)? {
@@ -18,13 +18,9 @@ impl Copier {
 		let compressed = src_meta.st_flags() & libc::UF_COMPRESSED != 0;
 		let dst_mode = if compressed { 0o600 } else { self.perm(src_meta.mode()) };
 
-		let offset = self.resume_offset(&src_meta);
-		let (mut dst, dst_meta) = self.open_dst(&src_meta, dst_mode, offset)?;
-
-		let offset = self.probe_resume(&mut src, &mut dst, offset);
-		if offset > 0 {
-			self.progress.resume(offset, &self.tx);
-		}
+		// fcopyfile copies the whole file regardless of the file position, so there is
+		// nothing to resume here: an existing destination is always re-copied in full.
+		let (dst, dst_meta) = self.open_dst(&src_meta, dst_mode)?;
 
 		if compressed {
 			Decmpfs::new(&src, &dst, &src_meta).copy(self, src_meta.dev() == dst_meta.dev())?;
@@ -139,7 +135,7 @@ impl Copier {
 		OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&self.from)
 	}
 
-	fn open_dst(&self, src: &Metadata, mode: u32, offset: u64) -> io::Result<(File, Metadata)> {
+	fn open_dst(&self, src: &Metadata, mode: u32) -> io::Result<(File, Metadata)> {
 		self.tx.ensure_open()?;
 
 		let dst = OpenOptions::new()
@@ -150,9 +146,7 @@ impl Copier {
 			.open(&self.to)?;
 
 		let meta = Self::ensure_distinct(src, &dst)?;
-		if offset == 0 {
-			dst.set_len(0)?;
-		}
+		dst.set_len(0)?;
 
 		Ok((dst, meta))
 	}

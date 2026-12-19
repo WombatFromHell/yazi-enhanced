@@ -100,13 +100,7 @@ impl Copier {
 			return 0;
 		}
 
-		let head = crate::resume::PROBE_WINDOW.min(offset);
-		let mut windows = vec![(0, head)];
-		if offset > crate::resume::PROBE_WINDOW {
-			windows.push((offset - crate::resume::PROBE_WINDOW, crate::resume::PROBE_WINDOW));
-		}
-
-		if !crate::resume::probe(src, dst, &windows) {
+		if !crate::resume::probe(src, dst, &crate::resume::windows(offset)) {
 			let _ = crate::resume::remove(&self.key());
 			let _ = dst.set_len(0);
 			let _ = src.seek(SeekFrom::Start(0));

@@ -165,11 +165,11 @@ impl File {
 		.await;
 
 		// CopyDone: the copy leg completed but the delete failed (e.g. a flaky mount); a
-		// re-issue retries the delete only. Surface the exception so the user knows.
+		// re-issue verifies the copy and deletes only. Surface the exception so the user knows.
 		if result.is_err() && resume::copy_done_exists(&task.to.to_string()) {
 			NotifyProxy::push_warn(
 				format!("Move {} to {}", task.from.display(), task.to.display()),
-				"Copied, but deleting the source failed (mount may be flaky); retry deletes only",
+				"Copied, but deleting the source failed (mount may be flaky); retry verifies the copy, then deletes the source",
 			);
 		}
 
