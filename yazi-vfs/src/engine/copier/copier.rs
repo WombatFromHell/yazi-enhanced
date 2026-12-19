@@ -96,7 +96,10 @@ where
 
 		// Replace links and unverified aliases only after copying successfully.
 		let dst = if self.replace { self.to.as_cow() } else { self.destination().await? };
-		let mut successor = Successor::new(&dst).await?;
+		let mut successor = match self.resume(&stat).await {
+			Some(successor) => successor,
+			None => Successor::new(&dst).await?,
+		};
 		let result = self.copy_start(src, &mut successor, stat).await;
 
 		match result {
@@ -128,6 +131,55 @@ where
 			}
 			Err(e) => Err(e),
 		}
+	}
+
+	/// Opt-in resume: adopt the retained partial for this destination when its record
+	/// validates; anything unusable is discarded (part + record) so the fresh copy
+	/// starts clean. Never fails the transfer — worst case is a full copy.
+	async fn resume(&self, stat: &Stat) -> Option<Successor> {
+		if !yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+			return None;
+		}
+
+		let key = self.to.to_string();
+		let records = yazi_fs::resume::load();
+		let Some(record) = records.get(&key) else { return None };
+		let Some(part) = record.part_url.as_deref().and_then(|p| p.parse::<UrlBuf>().ok()) else {
+			Self::discard(&key, &record).await;
+			return None;
+		};
+
+		let Ok(part_stat) = engine::stat(&part).await else {
+			Self::discard(&key, &record).await;
+			return None;
+		};
+		if !yazi_fs::resume::resumable(record, part_stat.len, yazi_fs::resume::sig_from_stat(stat), PER_CHUNK) {
+			Self::discard(&key, &record).await;
+			return None;
+		}
+
+		// Seed the bitmap and pre-report the chunks that will be skipped.
+		*self.bitmap.lock() = record.bitmap.clone().unwrap_or_default();
+		let skipped: u64 = (0..record.src_len.div_ceil(PER_CHUNK))
+			.filter(|i| self.is_marked(*i))
+			.map(|i| PER_CHUNK.min(record.src_len - i * PER_CHUNK))
+			.sum();
+		self.advance(skipped);
+
+		match Successor::adopt(&part).await {
+			Ok(successor) => Some(successor),
+			Err(_) => {
+				Self::discard(&key, &record).await;
+				None
+			}
+		}
+	}
+
+	async fn discard(key: &str, record: &yazi_fs::resume::Record) {
+		if let Some(part) = record.part_url.as_deref().and_then(|p| p.parse::<UrlBuf>().ok()) {
+			_ = engine::remove_file(part).await;
+		}
+		_ = yazi_fs::resume::remove(key);
 	}
 
 	async fn prepare(&self) -> io::Result<Sameness> {
@@ -206,6 +258,10 @@ where
 	}
 
 	async fn copy_chunk(&self, i: u64, len: u64, src: &RwFile, dst: &RwFile) -> io::Result<()> {
+		if self.is_marked(i) {
+			return Ok(());
+		}
+
 		let offset = i * PER_CHUNK;
 		let take = PER_CHUNK.min(len - offset);
 
@@ -233,6 +289,12 @@ where
 
 		self.mark_chunk(i);
 		Ok(())
+	}
+
+	fn is_marked(&self, i: u64) -> bool {
+		let bitmap = self.bitmap.lock();
+		let (byte_idx, bit_idx) = ((i / 8) as usize, (i % 8) as usize);
+		byte_idx < bitmap.len() && bitmap[byte_idx] & (1 << bit_idx) != 0
 	}
 
 	fn mark_chunk(&self, i: u64) {
@@ -291,5 +353,222 @@ where
 		} else {
 			Err(io::Error::new(ErrorKind::InvalidInput, "Not a regular file"))
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{sync::{OnceLock, atomic::Ordering}, time::Duration};
+
+	use parking_lot::Mutex;
+	use tokio::io::AsyncWriteExt;
+	use yazi_fs::engine::Attrs;
+	use yazi_shared::url::{AsUrl, UrlLike};
+
+	use super::*;
+	use crate::engine::lua::Lua;
+
+	// Serializes the tests that touch the process-global resume store or flag.
+	static GUARD: Mutex<()> = Mutex::new(());
+	static STATE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+	/// Isolates the resume store: points XDG_STATE_HOME at a test dir before the first
+	/// Xdg::state_dir() access locks it in.
+	fn state() -> std::path::PathBuf {
+		STATE.get_or_init(|| {
+			let dir = std::env::temp_dir().join(format!("yazi-vfs-copier-resume-{}", std::process::id()));
+			let _ = std::fs::remove_dir_all(&dir);
+			std::fs::create_dir_all(&dir).unwrap();
+			unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
+			dir
+		})
+		.clone()
+	}
+
+	fn test_dir(tag: &str) -> std::path::PathBuf {
+		let dir = state().join(tag);
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	fn url(path: &std::path::Path) -> UrlBuf { UrlBuf::from(path.to_owned()) }
+
+	fn payload(len: u64) -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() }
+
+	async fn poll_record(key: &str) -> yazi_fs::resume::Record {
+		for _ in 0..200 {
+			if let Some(record) = yazi_fs::resume::load().get(key) {
+				return record.clone();
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		panic!("no resume record written");
+	}
+
+	// I2/I3: cancel mid-copy — the part is retained and the interrupt recorded; re-issue
+	// completes the transfer cleanly (resumed when the bitmap validates, full copy otherwise).
+	#[tokio::test]
+	async fn cancel_retains_part_and_record() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("cancel");
+		let len = 128 * 1024 * 1024;
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, payload(len)).unwrap();
+
+		let key = url(&dst).to_string();
+		let rx = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false);
+
+		// Cancel once the successor temp exists, so the interrupt lands after the
+		// pre-copy checkpoints (where a closed receiver exits without recording).
+		let mut part = None;
+		for _ in 0..1000 {
+			part = std::fs::read_dir(&dir)
+				.unwrap()
+				.filter_map(Result::ok)
+				.map(|e| e.path())
+				.find(|p| p.extension().is_some_and(|e| e == "yazitmp"));
+			if part.is_some() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		let part = part.expect("successor temp never appeared");
+		drop(rx);
+
+		let record = poll_record(&key).await;
+		assert_eq!(record.part_url, Some(url(&part).to_string()), "record points at the retained part");
+		assert!(engine::stat(&url(&part)).await.is_ok(), "part retained");
+		assert!(!dst.exists());
+
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		assert_eq!(total, len);
+		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
+		assert!(yazi_fs::resume::load().is_empty(), "record removed on success");
+		assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no leftover temps");
+	}
+
+	// I1: seeded resume — the marked chunk is trusted as-is, the unmarked one is re-copied.
+	#[tokio::test]
+	async fn seeded_resume_trusts_marked_chunks() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("seeded");
+		let chunk = 8 * 1024 * 1024;
+		let len = chunk + 4096;
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, payload(len)).unwrap();
+		let src_mtime = yazi_fs::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap()).1;
+
+		// Part: chunk 0 garbage (marked -> trusted), chunk 1 zeros (unmarked -> re-copied).
+		let part = dir.join(".part");
+		let mut part_data = vec![0xA5u8; len as usize];
+		part_data[chunk as usize..].fill(0);
+		std::fs::write(&part, &part_data).unwrap();
+
+		let key = url(&dst).to_string();
+		yazi_fs::resume::put(
+			&key,
+			yazi_fs::resume::Record {
+				to: key.clone(),
+				part_url: Some(url(&part).to_string()),
+				offset: 0,
+				bitmap: Some(vec![0b01]),
+				src_len: len,
+				src_mtime,
+				ts: yazi_fs::resume::now_secs(),
+			},
+		)
+		.unwrap();
+
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		assert_eq!(total, len, "skipped + copied bytes account for the whole file");
+
+		let dst_data = std::fs::read(&dst).unwrap();
+		assert_eq!(&dst_data[..chunk as usize], &part_data[..chunk as usize], "marked chunk trusted as-is");
+		assert_eq!(&dst_data[chunk as usize..], &payload(len)[chunk as usize..], "unmarked chunk re-copied");
+		assert!(yazi_fs::resume::load().is_empty());
+	}
+
+	// A record whose source changed is discarded (part + record) and full-copies instead.
+	#[tokio::test]
+	async fn tampered_record_falls_back_to_full_copy() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("tampered");
+		let len = 4096;
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, payload(len)).unwrap();
+
+		let part = dir.join(".part");
+		std::fs::write(&part, vec![0u8; len as usize]).unwrap();
+		let key = url(&dst).to_string();
+		yazi_fs::resume::put(
+			&key,
+			yazi_fs::resume::Record {
+				to: key.clone(),
+				part_url: Some(url(&part).to_string()),
+				offset: 0,
+				bitmap: Some(vec![0b01]),
+				src_len: len,
+				src_mtime: 1,
+				ts: yazi_fs::resume::now_secs(),
+			},
+		)
+		.unwrap();
+
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		assert_eq!(total, len);
+		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
+		assert!(!part.exists(), "tampered part discarded");
+		assert!(yazi_fs::resume::load().is_empty(), "record discarded");
+	}
+
+	// I6: flag off — cancellation leaves no record and no retained temp.
+	#[tokio::test]
+	async fn flag_off_writes_nothing() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
+
+		let dir = test_dir("flag-off");
+		let src = dir.join("src");
+		std::fs::write(&src, payload(1024)).unwrap();
+
+		let rx = Copier::<Lua<'static>>::spawn(url(&src), url(&dir.join("dst")), Attrs::default(), false);
+		drop(rx);
+
+		for _ in 0..200 {
+			if std::fs::read_dir(&dir).unwrap().count() == 1 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "guard removed the temp");
+		assert!(yazi_fs::resume::load().is_empty());
+	}
+
+	// I3: the deterministic temp is reused across attempts (open-or-create, no truncate).
+	#[tokio::test]
+	async fn deterministic_temp_reused() {
+		let dir = test_dir("deterministic");
+		let target = dir.join("dst");
+		let key = "deadbeef";
+
+		let mut s1 = Successor::new_deterministic(&target, key).await.unwrap();
+		let url1 = s1.as_url().to_string();
+		s1.write_all(b"keep").await.unwrap();
+		s1.retain();
+
+		let mut s2 = Successor::new_deterministic(&target, key).await.unwrap();
+		assert_eq!(s2.as_url().to_string(), url1, "same key -> same temp url");
+		s2.write_all(b"XX").await.unwrap();
+		let url2 = s2.retain();
+
+		// Writes start at position 0; the untouched tail proves the open did not truncate.
+		assert_eq!(std::fs::read(url2.as_local().unwrap()).unwrap(), b"XXep");
 	}
 }

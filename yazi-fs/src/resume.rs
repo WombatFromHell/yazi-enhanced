@@ -120,6 +120,18 @@ pub fn put(to: &str, record: Record) -> io::Result<()> { Store::default().put(to
 
 pub fn remove(to: &str) -> io::Result<()> { Store::default().remove(to) }
 
+/// Whether a recorded partial can be resumed: the part is present at full length, the
+/// source signature is unchanged, and the bitmap is sized for the file. Pure — all
+/// evidence is passed in; callers fetch it (store, stat) beforehand.
+pub fn resumable(record: &Record, part_len: u64, src_sig: (u64, i64), chunk_size: u64) -> bool {
+	record.src_len == part_len
+		&& (record.src_len, record.src_mtime) == src_sig
+		&& record
+			.bitmap
+			.as_ref()
+			.is_some_and(|b| b.len() == part_len.div_ceil(chunk_size).div_ceil(8) as usize)
+}
+
 pub fn sig_from_stat(stat: &crate::stat::Stat) -> (u64, i64) {
 	let mtime = stat.mtime_dur().map(|d| d.as_nanos() as i64).unwrap_or(0);
 	(stat.len, mtime)
@@ -199,6 +211,36 @@ mod tests {
 
 		store.remove("file:///a").unwrap();
 		assert!(store.load().is_empty());
+	}
+
+	// T1: decision matrix — every resume-vs-full-copy branch of the pure validator.
+	#[test]
+	fn resumable_decision_matrix() {
+		let chunk = 8 * 1024 * 1024;
+		let mtime = 1_700_000_000_000_000_000i64;
+		let base = record("t", now_secs()); // src_len 4096, one bitmap byte
+
+		// All good: 4096 bytes = 1 chunk = 1 bitmap byte.
+		assert!(resumable(&base, 4096, (4096, mtime), chunk));
+
+		// Part size mismatch.
+		assert!(!resumable(&base, 4095, (4096, mtime), chunk));
+
+		// Source changed (len / mtime).
+		assert!(!resumable(&base, 4096, (4097, mtime), chunk));
+		assert!(!resumable(&base, 4096, (4096, mtime + 1), chunk));
+
+		// Bitmap length invalid (short / long / absent).
+		let short = Record { bitmap: Some(vec![]), ..base.clone() };
+		assert!(!resumable(&short, 4096, (4096, mtime), chunk));
+		let long = Record { bitmap: Some(vec![0, 0]), ..base.clone() };
+		assert!(!resumable(&long, 4096, (4096, mtime), chunk));
+		let none = Record { bitmap: None, ..base.clone() };
+		assert!(!resumable(&none, 4096, (4096, mtime), chunk));
+
+		// Multi-chunk with a partial last chunk: chunk+1 bytes = 2 chunks = 1 bitmap byte.
+		let two = Record { src_len: chunk + 1, bitmap: Some(vec![0b11]), ..base.clone() };
+		assert!(resumable(&two, chunk + 1, (chunk + 1, mtime), chunk));
 	}
 
 	// T3: a corrupt/garbage store parses to no records and never panics.

@@ -66,6 +66,20 @@ impl Successor {
 		DropGuard::dismiss(url)
 	}
 
+	/// Adopt an existing partial (e.g. a retained resume part) without creating or
+	/// truncating it; fails if the file is gone.
+	pub async fn adopt(url: impl AsUrl) -> io::Result<Self> {
+		let url = url.as_url().to_owned();
+		let file = Demand::default().write(true).open(&url).await?;
+
+		Ok(Self {
+			file,
+			url: DropGuard::new(url, |u| {
+				tokio::spawn(async move { _ = engine::remove_file(u).await });
+			}),
+		})
+	}
+
 	pub async fn new_deterministic(to: impl AsUrl, key: &str) -> io::Result<Self> {
 		let parent = to.as_url().parent().ok_or(io::ErrorKind::InvalidInput)?;
 		let url = parent.try_join(format!(".{key}.yazitmp"))?;
