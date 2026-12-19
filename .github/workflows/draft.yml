@@ -59,7 +59,7 @@ jobs:
       - name: Draft
         uses: softprops/action-gh-release@v3
         with:
-          draft: true
+          prerelease: true
           files: |
             yazi-*.zip
           generate_release_notes: true
