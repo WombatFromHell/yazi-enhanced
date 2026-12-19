@@ -13,220 +13,44 @@ permissions:
   contents: read
 
 jobs:
-  build-unix:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: i686-unknown-linux-gnu
-            gcc: gcc-i686-linux-gnu
-          - os: ubuntu-latest
-            target: riscv64gc-unknown-linux-gnu
-            gcc: gcc-riscv64-linux-gnu
-          - os: ubuntu-latest
-            target: sparc64-unknown-linux-gnu
-            gcc: gcc-sparc64-linux-gnu
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    env:
-      CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: i686-linux-gnu-gcc
-      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-      CARGO_TARGET_SPARC64_UNKNOWN_LINUX_GNU_LINKER: sparc64-linux-gnu-gcc
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install gcc
-        if: matrix.gcc != ''
-        run: sudo apt update && sudo apt install -yq ${{ matrix.gcc }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Build
-        run: ./scripts/build.sh ${{ matrix.target }}
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.target }}
-          path: |
-            yazi-${{ matrix.target }}.zip
-            yazi-${{ matrix.target }}.deb
-
-  build-windows:
-    strategy:
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link.exe
-      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER: lld-link.exe
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: v0.16.0
-
-      - name: Build
-        run: cargo xtask dist --target ${{ matrix.target }}
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.target }}
-          path: yazi-${{ matrix.target }}.zip
-
   build-musl:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-          - target: aarch64-unknown-linux-musl
     container:
-      image: docker://ghcr.io/cross-rs/${{ matrix.target }}:edge
+      image: docker://ghcr.io/cross-rs/x86_64-unknown-linux-musl:edge
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-musl
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Build
-        run: ./scripts/build.sh ${{ matrix.target }}
+        run: cargo xtask build --target x86_64-unknown-linux-musl
+
+      - name: Package
+        run: |
+          command -v zip >/dev/null || (apt-get update && apt-get install -yq zip)
+          mkdir -p yazi-x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/yazi yazi-x86_64-unknown-linux-musl/
+          cp target/x86_64-unknown-linux-musl/release/ya yazi-x86_64-unknown-linux-musl/
+          cp README.md LICENSE yazi-x86_64-unknown-linux-musl/
+          zip -r yazi-x86_64-unknown-linux-musl.zip yazi-x86_64-unknown-linux-musl
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
-          path: |
-            yazi-${{ matrix.target }}.zip
-            yazi-${{ matrix.target }}.deb
-
-  build-snap:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup LXD
-        uses: canonical/setup-lxd@v1
-
-      - name: Setup snapcraft
-        run: sudo snap install --classic snapcraft
-
-      - name: Build snap
-        run: snapcraft --verbose
-
-      - name: Rename snap
-        run: mv yazi_*.snap yazi-${{ matrix.arch }}.snap
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: snap-${{ matrix.arch }}
-          path: yazi-${{ matrix.arch }}.snap
-
-  build-msi:
-    needs: [build-windows]
-    runs-on: windows-latest
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            arch: x64
-          - target: aarch64-pc-windows-msvc
-            arch: arm64
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ matrix.target }}
-
-      - name: Package MSI
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-
-          dotnet tool install --global wix
-          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'yazi-fm').version
-
-          Expand-Archive "yazi-${{ matrix.target }}.zip" -DestinationPath .
-          $source = (Resolve-Path "yazi-${{ matrix.target }}").Path
-
-          wix build assets/msi.wxs -acceptEula wix7 -arch ${{ matrix.arch }} -d "SourceDir=$source" -d "Version=$version" -pdbtype none -o "yazi-${{ matrix.target }}.msi"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: msi-${{ matrix.target }}
-          path: yazi-${{ matrix.target }}.msi
-
-  snap:
-    runs-on: ubuntu-latest
-    needs: [build-snap]
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: snap-*
-          merge-multiple: true
-
-      - name: Setup snapcraft
-        run: sudo snap install --classic snapcraft
-
-      - name: Push snap to candidate channel
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_TOKEN }}
-        run: |
-          parallel 'snapcraft upload -v --release latest/candidate {}' ::: yazi-*.snap
-
-      - name: Push snap to edge channel
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        env:
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_TOKEN }}
-        run: |
-          parallel 'snapcraft upload -v --release latest/edge {}' ::: yazi-*.snap
+          name: x86_64-unknown-linux-musl
+          path: yazi-x86_64-unknown-linux-musl.zip
 
   draft:
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    needs: [build-unix, build-windows, build-musl, build-snap, build-msi]
+    needs: [build-musl]
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -238,9 +62,6 @@ jobs:
           draft: true
           files: |
             yazi-*.zip
-            yazi-*.deb
-            yazi-*.snap
-            yazi-*.msi
           generate_release_notes: true
 
   nightly:
@@ -248,13 +69,13 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    needs: [build-unix, build-windows, build-musl, build-snap, build-msi]
+    needs: [build-musl]
     steps:
       - run: |
           echo 'NIGHTLY_BODY<<EOF' >> $GITHUB_ENV
           echo "From commit: ${GITHUB_SHA:0:8}" >> $GITHUB_ENV
           echo "Generated on: $(date -u +"%Y-%m-%d %H:%M") UTC" >> $GITHUB_ENV
-          echo "Nightly changelog: https://github.com/sxyazi/yazi/blob/main/CHANGELOG.md#unreleased" >> $GITHUB_ENV
+          echo "Nightly changelog: https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md#unreleased" >> $GITHUB_ENV
           echo "EOF" >> $GITHUB_ENV
 
       - uses: actions/checkout@v7
@@ -275,16 +96,6 @@ jobs:
           prerelease: true
           files: |
             yazi-*.zip
-            yazi-*.deb
-            yazi-*.snap
-            yazi-*.msi
           name: Nightly Build
           body: ${{ env.NIGHTLY_BODY }}
           target_commitish: ${{ github.sha }}
-
-      - name: Publish APT nightly
-        uses: peter-evans/repository-dispatch@v4
-        with:
-          token: ${{ secrets.BUILDS_TOKEN }}
-          repository: yazi-rs/builds
-          event-type: publish-apt
