@@ -124,6 +124,7 @@ where
 					src_len: stat.len,
 					src_mtime,
 					ts: yazi_fs::resume::now_secs(),
+					done: false,
 				};
 				let to = record.to.clone();
 				let _ = yazi_fs::resume::put(&to, record);
@@ -143,18 +144,23 @@ where
 
 		let key = self.to.to_string();
 		let records = yazi_fs::resume::load();
-		let Some(record) = records.get(&key) else { return None };
+		let record = records.get(&key)?;
 		let Some(part) = record.part_url.as_deref().and_then(|p| p.parse::<UrlBuf>().ok()) else {
-			Self::discard(&key, &record).await;
+			Self::discard(&key, record).await;
 			return None;
 		};
 
 		let Ok(part_stat) = engine::stat(&part).await else {
-			Self::discard(&key, &record).await;
+			Self::discard(&key, record).await;
 			return None;
 		};
-		if !yazi_fs::resume::resumable(record, part_stat.len, yazi_fs::resume::sig_from_stat(stat), PER_CHUNK) {
-			Self::discard(&key, &record).await;
+		if !yazi_fs::resume::resumable(
+			record,
+			part_stat.len,
+			yazi_fs::resume::sig_from_stat(stat),
+			PER_CHUNK,
+		) {
+			Self::discard(&key, record).await;
 			return None;
 		}
 
@@ -169,7 +175,7 @@ where
 		match Successor::adopt(&part).await {
 			Ok(successor) => Some(successor),
 			Err(_) => {
-				Self::discard(&key, &record).await;
+				Self::discard(&key, record).await;
 				None
 			}
 		}
@@ -358,39 +364,14 @@ where
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::{OnceLock, atomic::Ordering}, time::Duration};
+	use std::{sync::atomic::Ordering, time::Duration};
 
-	use parking_lot::Mutex;
 	use tokio::io::AsyncWriteExt;
 	use yazi_fs::engine::Attrs;
 	use yazi_shared::url::{AsUrl, UrlLike};
 
 	use super::*;
-	use crate::engine::lua::Lua;
-
-	// Serializes the tests that touch the process-global resume store or flag.
-	static GUARD: Mutex<()> = Mutex::new(());
-	static STATE: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-	/// Isolates the resume store: points XDG_STATE_HOME at a test dir before the first
-	/// Xdg::state_dir() access locks it in.
-	fn state() -> std::path::PathBuf {
-		STATE.get_or_init(|| {
-			let dir = std::env::temp_dir().join(format!("yazi-vfs-copier-resume-{}", std::process::id()));
-			let _ = std::fs::remove_dir_all(&dir);
-			std::fs::create_dir_all(&dir).unwrap();
-			unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-			dir
-		})
-		.clone()
-	}
-
-	fn test_dir(tag: &str) -> std::path::PathBuf {
-		let dir = state().join(tag);
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		dir
-	}
+	use crate::{engine::lua::Lua, test_util::{GUARD, test_dir}};
 
 	fn url(path: &std::path::Path) -> UrlBuf { UrlBuf::from(path.to_owned()) }
 
@@ -443,7 +424,10 @@ mod tests {
 		assert!(engine::stat(&url(&part)).await.is_ok(), "part retained");
 		assert!(!dst.exists());
 
-		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false)
+			.total()
+			.await
+			.unwrap();
 		assert_eq!(total, len);
 		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
 		assert!(yazi_fs::resume::load().is_empty(), "record removed on success");
@@ -465,31 +449,40 @@ mod tests {
 
 		// Part: chunk 0 garbage (marked -> trusted), chunk 1 zeros (unmarked -> re-copied).
 		let part = dir.join(".part");
-		let mut part_data = vec![0xA5u8; len as usize];
+		let mut part_data = vec![0xa5u8; len as usize];
 		part_data[chunk as usize..].fill(0);
 		std::fs::write(&part, &part_data).unwrap();
 
 		let key = url(&dst).to_string();
-		yazi_fs::resume::put(
-			&key,
-			yazi_fs::resume::Record {
-				to: key.clone(),
-				part_url: Some(url(&part).to_string()),
-				offset: 0,
-				bitmap: Some(vec![0b01]),
-				src_len: len,
-				src_mtime,
-				ts: yazi_fs::resume::now_secs(),
-			},
-		)
+		yazi_fs::resume::put(&key, yazi_fs::resume::Record {
+			to: key.clone(),
+			part_url: Some(url(&part).to_string()),
+			offset: 0,
+			bitmap: Some(vec![0b01]),
+			src_len: len,
+			src_mtime,
+			ts: yazi_fs::resume::now_secs(),
+			done: false,
+		})
 		.unwrap();
 
-		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false)
+			.total()
+			.await
+			.unwrap();
 		assert_eq!(total, len, "skipped + copied bytes account for the whole file");
 
 		let dst_data = std::fs::read(&dst).unwrap();
-		assert_eq!(&dst_data[..chunk as usize], &part_data[..chunk as usize], "marked chunk trusted as-is");
-		assert_eq!(&dst_data[chunk as usize..], &payload(len)[chunk as usize..], "unmarked chunk re-copied");
+		assert_eq!(
+			&dst_data[..chunk as usize],
+			&part_data[..chunk as usize],
+			"marked chunk trusted as-is"
+		);
+		assert_eq!(
+			&dst_data[chunk as usize..],
+			&payload(len)[chunk as usize..],
+			"unmarked chunk re-copied"
+		);
 		assert!(yazi_fs::resume::load().is_empty());
 	}
 
@@ -507,21 +500,22 @@ mod tests {
 		let part = dir.join(".part");
 		std::fs::write(&part, vec![0u8; len as usize]).unwrap();
 		let key = url(&dst).to_string();
-		yazi_fs::resume::put(
-			&key,
-			yazi_fs::resume::Record {
-				to: key.clone(),
-				part_url: Some(url(&part).to_string()),
-				offset: 0,
-				bitmap: Some(vec![0b01]),
-				src_len: len,
-				src_mtime: 1,
-				ts: yazi_fs::resume::now_secs(),
-			},
-		)
+		yazi_fs::resume::put(&key, yazi_fs::resume::Record {
+			to:        key.clone(),
+			part_url:  Some(url(&part).to_string()),
+			offset:    0,
+			bitmap:    Some(vec![0b01]),
+			src_len:   len,
+			src_mtime: 1,
+			ts:        yazi_fs::resume::now_secs(),
+			done:      false,
+		})
 		.unwrap();
 
-		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false).total().await.unwrap();
+		let total = Copier::<Lua<'static>>::spawn(url(&src), url(&dst), Attrs::default(), false)
+			.total()
+			.await
+			.unwrap();
 		assert_eq!(total, len);
 		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
 		assert!(!part.exists(), "tampered part discarded");
@@ -538,7 +532,8 @@ mod tests {
 		let src = dir.join("src");
 		std::fs::write(&src, payload(1024)).unwrap();
 
-		let rx = Copier::<Lua<'static>>::spawn(url(&src), url(&dir.join("dst")), Attrs::default(), false);
+		let rx =
+			Copier::<Lua<'static>>::spawn(url(&src), url(&dir.join("dst")), Attrs::default(), false);
 		drop(rx);
 
 		for _ in 0..200 {

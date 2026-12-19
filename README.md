@@ -15,6 +15,7 @@ A personal fork of [sxyazi/yazi](https://github.com/sxyazi/yazi) that tracks ups
 | 📈 **Transfer speed and ETA** | Copy, move, download and upload tasks show their speed and time left in the task manager (<kbd>w</kbd>), and the status bar shows the overall speed and ETA, so you don't need to open the task manager. The scheduler measures speed over a 5s window and only between progress changes, so bursty transfers (SFTP to a USB drive) give a steady value, and a stalled task shows `0B/s`. Progress refreshes every 250ms instead of 500ms. |
 | 🔎 **Search on SFTP** | <kbd>s</kbd> (`fd` plugin) works on SFTP directories too: the remote tree is walked breadth-first through Yazi's VFS, matching names by smart-case substring (no regex, since `fd` can't run remotely). |
 | 🧊 **No refetching on files being written** | While a copy or move writes a file, the MIME fetchers and preloaders skip it, instead of rerunning each time the growing file changes. When the transfer ends, even if it is cancelled or fails, the file is reported once so that they run on the final file. |
+| ⏯️ **Resumable transfers** | Re-issuing an interrupted copy or move continues from where it stopped instead of starting over: the VFS copier records completed chunks, the legacy copier records the byte offset, and a move whose copy finished but whose source delete failed retries the delete only. Opt in with `tasks.partial_resume = true`. |
 
 Build from source with `cargo build --release --locked`; the binaries are in `target/release/`.
 

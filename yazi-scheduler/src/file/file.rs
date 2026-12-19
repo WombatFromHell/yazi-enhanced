@@ -5,14 +5,14 @@ use hashbrown::HashSet;
 use parking_lot::RwLock;
 use tokio::{io::{self, ErrorKind::NotFound}, sync::mpsc};
 use yazi_dds::Pump;
-use yazi_fs::{Cwd, FsHash128, FsUrl, engine::{Engine, local::Local}, ok_or_not_found, stat::Stat};
+use yazi_fs::{Cwd, FsHash128, FsUrl, engine::{Engine, local::Local}, ok_or_not_found, resume, stat::Stat};
 use yazi_macro::{defer, ok_or_not_found, warn};
-use yazi_shared::{id::Id, url::{AsUrl, UrlBuf}};
+use yazi_shared::{id::Id, url::{AsUrl, UrlBuf, UrlLike}};
 use yazi_shim::io::ErrorExt;
 use yazi_vfs::{Stamp, VfsStat, engine::{self, Successor}, unique_file_with};
 
 use super::{FileInCopy, FileInDelete, FileInHardlink, FileInLink, FileInTrash};
-use crate::{LOW, NORMAL, TaskOp, TaskOps, TasksProxy, ctx, ctx_or_not_found, file::{FileIn, FileInDownload, FileInMove, FileInUpload, FileOutCopy, FileOutCopyDo, FileOutDelete, FileOutDownload, FileOutDownloadDo, FileOutHardlink, FileOutHardlinkDo, FileOutLink, FileOutMove, FileOutMoveDo, FileOutTrash, FileOutUpload, FileOutUploadDo, Traverse}, hook::{HookInOutCopy, HookInOutHardlink, HookInOutLink, HookInOutMove}};
+use crate::{LOW, NORMAL, NotifyProxy, TaskOp, TaskOps, TasksProxy, ctx, ctx_or_not_found, file::{FileIn, FileInDownload, FileInMove, FileInUpload, FileOutCopy, FileOutCopyDo, FileOutDelete, FileOutDownload, FileOutDownloadDo, FileOutHardlink, FileOutHardlinkDo, FileOutLink, FileOutMove, FileOutMoveDo, FileOutTrash, FileOutUpload, FileOutUploadDo, Traverse}, hook::{HookInOutCopy, HookInOutHardlink, HookInOutLink, HookInOutMove}};
 
 pub struct File {
 	ops: TaskOps,
@@ -154,9 +154,26 @@ impl File {
 		self.writing.write().insert(task.to.clone());
 		defer!(self.written(task.id, &task.to));
 
-		let rx = ctx!(task, engine::r#move(&task.from, &task.to, stat, task.follow).await)?;
-		ctx_or_not_found!(task, rx.total_with(|n| self.ops.out(task.id, FileOutMoveDo::Adv(n))).await);
+		let result: anyhow::Result<()> = async {
+			let rx = ctx!(task, engine::r#move(&task.from, &task.to, stat, task.follow).await)?;
+			let _ = ctx_or_not_found!(
+				task,
+				rx.total_with(|n| self.ops.out(task.id, FileOutMoveDo::Adv(n))).await
+			);
+			Ok(())
+		}
+		.await;
 
+		// CopyDone: the copy leg completed but the delete failed (e.g. a flaky mount); a
+		// re-issue retries the delete only. Surface the exception so the user knows.
+		if result.is_err() && resume::copy_done_exists(&task.to.to_string()) {
+			NotifyProxy::push_warn(
+				format!("Move {} to {}", task.from.display(), task.to.display()),
+				"Copied, but deleting the source failed (mount may be flaky); retry deletes only",
+			);
+		}
+
+		result?;
 		Ok(self.ops.out(task.id, FileOutMoveDo::Succ(false)))
 	}
 
@@ -385,8 +402,11 @@ impl File {
 
 		let cache = ctx!(task, task.target.cache_entry(), "Cannot determine cache path")?;
 		let key = cache.as_url().hash_u128().to_string();
-		let successor =
-			ctx!(task, Successor::new_deterministic(&cache, &key).await, "Cannot determine download cache")?;
+		let successor = ctx!(
+			task,
+			Successor::new_deterministic(&cache, &key).await,
+			"Cannot determine download cache"
+		)?;
 
 		let rx = ctx!(task, engine::copy(&task.target, &successor, stat, false).await)?;
 		match rx.total_with(|n| self.ops.out(task.id, FileOutDownloadDo::Adv(n))).await {
@@ -436,8 +456,11 @@ impl File {
 		ctx!(task, stamp.validate(stat, task.target.as_url()))?;
 
 		let key = task.target.hash_u128().to_string();
-		let successor =
-			ctx!(task, Successor::new_deterministic(&task.target, &key).await, "Cannot determine temporary upload path")?;
+		let successor = ctx!(
+			task,
+			Successor::new_deterministic(&task.target, &key).await,
+			"Cannot determine temporary upload path"
+		)?;
 		let rx = ctx!(task, engine::copy(cache, &successor, stat.mode, false).await)?;
 		ctx!(task, rx.total_with(|n| self.ops.out(task.id, FileOutUploadDo::Adv(n))).await)?;
 

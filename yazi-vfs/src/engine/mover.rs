@@ -1,7 +1,7 @@
 use std::io::{self, ErrorKind};
 
 use tokio::{join, select, sync::mpsc};
-use yazi_fs::{engine::{Attrs, Engine, Transit}, stat::Stat};
+use yazi_fs::{engine::{Attrs, Engine, Transit}, resume, stat::Stat};
 use yazi_macro::ok_or_not_found;
 use yazi_shared::{path::PathBufDyn, url::{AsUrl, UrlBuf, UrlLike}};
 use yazi_shim::{io::ErrorExt, tokio::SenderExt};
@@ -55,13 +55,22 @@ impl Mover {
 
 	async fn fallback(&self, lstat: Stat) -> io::Result<u64> {
 		let stat = self.follow(lstat).await?;
+		let key = self.to.to_string();
 		let remaining = if stat.is_orphan() || (stat.is_indirect() && !self.follow) {
 			self.symlink(stat).await.map(|()| stat.len)?
 		} else if stat.is_dir() {
 			return Err(ErrorKind::IsADirectory.into());
 		} else {
-			engine::copy(&self.from, &self.to, self.attrs, true).await?.forward(&self.tx).await?;
-			0
+			// CopyDone (move delete-leg): the copy leg already completed; retry deletes only.
+			let dst_len = engine::lstat(&self.to).await.ok().map(|s| s.len);
+			let sig = resume::sig_from_stat(&stat);
+			if resume::copy_done(resume::load().get(&key), sig, dst_len) {
+				stat.len
+			} else {
+				engine::copy(&self.from, &self.to, self.attrs, true).await?.forward(&self.tx).await?;
+				resume::copy_done_write(&key, sig);
+				0
+			}
 		};
 
 		self.tx.ensure_open()?;
@@ -71,6 +80,7 @@ impl Mover {
 			engine::remove_file(&self.from).await?;
 		}
 
+		resume::copy_done_clear(&key);
 		Ok(remaining)
 	}
 
@@ -119,5 +129,44 @@ impl Mover {
 			Err(e) if e.kind() == ErrorKind::NotFound || e.is_filesystem_loop() => Ok(None),
 			Err(e) => Err(e),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::Ordering;
+
+	use super::*;
+	use crate::test_util::{GUARD, test_dir};
+
+	// I7: CopyDone record — the vfs move retries the delete only, never re-transfers.
+	#[tokio::test]
+	async fn move_copy_done_retries_delete_only() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("move-copy-done");
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, b"payload").unwrap();
+		// Same length, different content: a re-copy would overwrite it, delete-only keeps it.
+		std::fs::write(&dst, b"XXXXXXX").unwrap();
+
+		let key = UrlBuf::from(dst.clone()).to_string();
+		let sig = yazi_fs::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap());
+		yazi_fs::resume::copy_done_write(&key, sig);
+
+		let total =
+			Mover::new(UrlBuf::from(src.clone()), UrlBuf::from(dst.clone()), Attrs::default(), false)
+				.spawn()
+				.total()
+				.await
+				.unwrap();
+
+		assert_eq!(total, 7);
+		assert!(!src.exists(), "source deleted");
+		assert_eq!(std::fs::read(&dst).unwrap(), b"XXXXXXX", "no re-transfer");
+		assert!(yazi_fs::resume::load().get(&key).is_none(), "record cleared after delete");
+
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
 	}
 }

@@ -2,9 +2,10 @@ use std::{fs::{self, symlink_metadata}, io::{self, ErrorKind}, path::{Path, Path
 
 use tokio::{sync::mpsc, task::spawn_blocking};
 use yazi_macro::ok_or_not_found;
+use yazi_shared::url::UrlBuf;
 use yazi_shim::{io::ErrorExt, tokio::SenderExt};
 
-use crate::{copier::Copier, engine::{Attrs, Transit}, identity::Identity, stat::Stat, symlinker::Symlinker};
+use crate::{copier::Copier, engine::{Attrs, Transit}, identity::Identity, resume::{self, sig_from_stat}, stat::Stat, symlinker::Symlinker};
 
 pub(crate) struct Mover {
 	from:   PathBuf,
@@ -76,12 +77,23 @@ impl Mover {
 
 	fn fallback(self, lstat: Stat, target: Option<PathBuf>) -> io::Result<u64> {
 		let stat = self.follow(lstat)?;
+		let key = UrlBuf::from(self.to.clone()).to_string();
 		let remaining = if stat.is_orphan() || (stat.is_indirect() && !self.follow) {
 			self.symlink(stat, target).map(|()| stat.len)?
 		} else if stat.is_dir() {
 			return Err(ErrorKind::IsADirectory.into());
 		} else {
-			Copier::new(&self.from, self.to, self.attrs, true, self.tx.clone())?.work()?
+			// CopyDone (move delete-leg): the copy leg already completed; retry deletes only.
+			let dst_len = fs::metadata(&self.to).map(|m| m.len()).ok();
+			let sig = sig_from_stat(&stat);
+			if resume::copy_done(resume::load().get(&key), sig, dst_len) {
+				stat.len
+			} else {
+				let remaining =
+					Copier::new(&self.from, self.to, self.attrs, true, self.tx.clone())?.work()?;
+				resume::copy_done_write(&key, sig);
+				remaining
+			}
 		};
 
 		self.tx.ensure_open()?;
@@ -91,6 +103,7 @@ impl Mover {
 			fs::remove_file(&self.from)?;
 		}
 
+		resume::copy_done_clear(&key);
 		Ok(remaining)
 	}
 
@@ -158,5 +171,54 @@ impl Mover {
 			Err(e) if e.kind() == ErrorKind::NotFound || e.is_filesystem_loop() => Ok(None),
 			Err(e) => Err(e),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::Ordering;
+
+	use yazi_shared::url::UrlBuf;
+
+	use super::*;
+	use crate::test_util::{GUARD, test_dir};
+
+	// I7: CopyDone record — the move retries the delete only, never re-transfers;
+	// a stale record (source changed) falls back to a full copy.
+	#[test]
+	fn move_copy_done_retries_delete_only() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("move-copy-done");
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, b"payload").unwrap();
+		// Same length, different content: a re-copy would overwrite it, delete-only keeps it.
+		std::fs::write(&dst, b"XXXXXXX").unwrap();
+
+		let key = UrlBuf::from(dst.clone()).to_string();
+		let sig = crate::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap());
+		crate::resume::copy_done_write(&key, sig);
+
+		let lstat = Stat::new("src", std::fs::symlink_metadata(&src).unwrap());
+		let result = Mover::new(&src, &dst, Attrs::default(), false).fallback(lstat, None);
+
+		assert!(result.is_ok(), "{result:?}");
+		assert!(!src.exists(), "source deleted");
+		assert_eq!(std::fs::read(&dst).unwrap(), b"XXXXXXX", "no re-transfer");
+		assert!(crate::resume::load().get(&key).is_none(), "record cleared after delete");
+
+		// Stale record (source changed since): full copy instead.
+		std::fs::write(&src, b"payload2").unwrap();
+		std::fs::write(&dst, b"XXXXXXX").unwrap();
+		crate::resume::copy_done_write(&key, sig);
+		let lstat = Stat::new("src", std::fs::symlink_metadata(&src).unwrap());
+		let result = Mover::new(&src, &dst, Attrs::default(), false).fallback(lstat, None);
+
+		assert!(result.is_ok(), "{result:?}");
+		assert_eq!(std::fs::read(&dst).unwrap(), b"payload2", "stale sig -> full copy");
+		assert!(crate::resume::load().get(&key).is_none(), "record cleared after delete");
+
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
 	}
 }

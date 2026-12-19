@@ -117,35 +117,10 @@ impl Copier {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use std::{path::PathBuf, sync::{Mutex, OnceLock, atomic::Ordering}, time::Duration};
+	use std::{sync::atomic::Ordering, time::Duration};
 
 	use super::*;
-
-	// Serializes the tests that touch the process-global resume store or flag.
-	static GUARD: Mutex<()> = Mutex::new(());
-	static STATE: OnceLock<PathBuf> = OnceLock::new();
-
-	/// Isolates the resume store: points XDG_STATE_HOME at a test dir before the first
-	/// Xdg::state_dir() access locks it in.
-	fn state() -> PathBuf {
-		STATE
-			.get_or_init(|| {
-				let dir =
-					std::env::temp_dir().join(format!("yazi-fs-copier-resume-{}", std::process::id()));
-				let _ = std::fs::remove_dir_all(&dir);
-				std::fs::create_dir_all(&dir).unwrap();
-				unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-				dir
-			})
-			.clone()
-	}
-
-	fn test_dir(tag: &str) -> PathBuf {
-		let dir = state().join(tag);
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		dir
-	}
+	use crate::test_util::{GUARD, test_dir};
 
 	fn payload(len: u64) -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() }
 
@@ -182,6 +157,7 @@ mod tests {
 			src_len: sig.0,
 			src_mtime: sig.1,
 			ts: crate::resume::now_secs(),
+			done: false,
 		})
 		.unwrap();
 
@@ -238,5 +214,38 @@ mod tests {
 		assert!(result.is_ok(), "{result:?}");
 		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
 		assert!(crate::resume::load().is_empty(), "record cleared on success");
+	}
+
+	// I6: flag off — an interrupt writes no record (the legacy copier stages nothing).
+	#[test]
+	fn flag_off_writes_no_record() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
+
+		let dir = test_dir("flag-off");
+		let len = 64 * 1024 * 1024;
+		let (src, dst) = seed(&dir, len);
+
+		let (tx, rx) = mpsc::channel(20);
+		let (src_run, dst_run) = (src.clone(), dst.clone());
+		let handle = std::thread::spawn(move || {
+			Copier::new(src_run, dst_run, Attrs::default(), false, tx).unwrap().work()
+		});
+
+		// Cancel once the copy is observably underway.
+		let mut started = false;
+		for _ in 0..2500 {
+			started = std::fs::metadata(&dst).map(|m| m.len()).ok().is_some_and(|n| n > 0);
+			if started {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		assert!(started, "copy never started");
+		drop(rx);
+
+		let result = handle.join().unwrap();
+		assert!(matches!(result, Err(ref e) if e.kind() == ErrorKind::Interrupted), "{result:?}");
+		assert!(crate::resume::load().is_empty(), "no record with the flag off");
 	}
 }

@@ -101,7 +101,7 @@ process_workers  = 5
 image_alloc      = 536870912  # 512MB
 image_bound      = [ 10000, 10000 ]
 suppress_preload = false
-partial_resume   = false
+partial_resume   = false  # Opt-in: resume interrupted copies/moves from recorded progress
 
 [plugin]
 fetchers = [

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, io::{self, Read, Seek, SeekFrom}, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, io::{self, Read, Seek, SeekFrom}, path::PathBuf, sync::atomic::Ordering, time::{SystemTime, UNIX_EPOCH}};
 
 use crate::Xdg;
 
@@ -13,6 +13,9 @@ pub struct Record {
 	pub src_len:   u64,
 	pub src_mtime: i64,
 	pub ts:        u64,
+	/// CopyDone (move delete-leg): the copy leg completed; a retried move only
+	/// re-attempts the delete.
+	pub done:      bool,
 }
 
 impl Record {
@@ -32,12 +35,14 @@ impl Record {
 		s.push_str(&self.src_mtime.to_string());
 		s.push('\t');
 		s.push_str(&self.ts.to_string());
+		s.push('\t');
+		s.push_str(if self.done { "1" } else { "0" });
 		s
 	}
 
 	fn deserialize(line: &str) -> Option<Self> {
 		let parts: Vec<&str> = line.split('\t').collect();
-		if parts.len() != 7 {
+		if parts.len() != 8 {
 			return None;
 		}
 
@@ -53,6 +58,7 @@ impl Record {
 			src_len:   parts[4].parse().ok()?,
 			src_mtime: parts[5].parse().ok()?,
 			ts:        parts[6].parse().ok()?,
+			done:      parts[7] == "1",
 		})
 	}
 }
@@ -155,6 +161,47 @@ pub fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// CopyDone (move delete-leg): the copy leg completed, so a retried move only
+/// re-attempts the delete. Pure validator — callers pass the record and evidence;
+/// flag-gated so disabling the feature restores full-copy retries.
+pub fn copy_done(record: Option<&Record>, src_sig: (u64, i64), dst_len: Option<u64>) -> bool {
+	yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed)
+		&& record
+			.is_some_and(|r| r.done && dst_len == Some(r.src_len) && (r.src_len, r.src_mtime) == src_sig)
+}
+
+/// CopyDone (move delete-leg): records copy-leg completion for a move whose delete
+/// failed; the retry skips the transfer and re-attempts only the delete.
+pub fn copy_done_write(to: &str, src_sig: (u64, i64)) {
+	if !yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+		return;
+	}
+
+	let _ = put(to, Record {
+		to:        to.to_owned(),
+		part_url:  None,
+		offset:    src_sig.0,
+		bitmap:    None,
+		src_len:   src_sig.0,
+		src_mtime: src_sig.1,
+		ts:        now_secs(),
+		done:      true,
+	});
+}
+
+pub fn copy_done_clear(to: &str) {
+	if !yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+		return;
+	}
+
+	let _ = remove(to);
+}
+
+/// Whether a CopyDone record exists for `to` — the move-failure warning hook.
+pub fn copy_done_exists(to: &str) -> bool {
+	yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) && load().get(to).is_some_and(|r| r.done)
+}
+
 /// Content probe at resume (stale-attr-cache defense): compares src against the
 /// retained part at `windows` — (offset, len) pairs over regions the part is known
 /// to hold valid data for. The sig is the pre-filter; the probe catches same-length
@@ -216,6 +263,7 @@ mod tests {
 			src_len: 4096,
 			src_mtime: 1_700_000_000_000_000_000,
 			ts,
+			done: false,
 		}
 	}
 
@@ -275,6 +323,29 @@ mod tests {
 		// Multi-chunk with a partial last chunk: chunk+1 bytes = 2 chunks = 1 bitmap byte.
 		let two = Record { src_len: chunk + 1, bitmap: Some(vec![0b11]), ..base.clone() };
 		assert!(resumable(&two, chunk + 1, (chunk + 1, mtime), chunk));
+	}
+
+	// I7 (unit): copy_done decision matrix — done flag, sig, dst size, flag gating.
+	#[test]
+	fn copy_done_decision_matrix() {
+		use crate::test_util::GUARD;
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let mtime = 1_700_000_000_000_000_000i64;
+		let rec = Record { done: true, src_len: 4096, src_mtime: mtime, ..record("t", now_secs()) };
+
+		assert!(copy_done(Some(&rec), (4096, mtime), Some(4096)));
+		assert!(!copy_done(Some(&rec), (4097, mtime), Some(4096)), "src sig mismatch");
+		assert!(!copy_done(Some(&rec), (4096, mtime + 1), Some(4096)), "src mtime mismatch");
+		assert!(!copy_done(Some(&rec), (4096, mtime), None), "dst missing");
+		assert!(!copy_done(Some(&rec), (4096, mtime), Some(4095)), "dst truncated");
+		let not_done = Record { done: false, ..rec.clone() };
+		assert!(!copy_done(Some(&not_done), (4096, mtime), Some(4096)), "not a CopyDone record");
+		assert!(!copy_done(None, (4096, mtime), Some(4096)), "no record");
+
+		yazi_shared::PARTIAL_RESUME.store(false, Ordering::Relaxed);
+		assert!(!copy_done(Some(&rec), (4096, mtime), Some(4096)), "flag off");
 	}
 
 	// T3: a corrupt/garbage store parses to no records and never panics.

@@ -148,6 +148,7 @@ impl Copier {
 					src_len: sig.0,
 					src_mtime: sig.1,
 					ts: crate::resume::now_secs(),
+					done: false,
 				});
 			}
 			_ => {}
