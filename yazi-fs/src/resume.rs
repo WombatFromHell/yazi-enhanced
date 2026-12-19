@@ -1,0 +1,243 @@
+use std::{collections::HashMap, fs, io, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+use crate::Xdg;
+
+const TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+	pub to:        String,
+	pub part_url:  Option<String>,
+	pub offset:    u64,
+	pub bitmap:    Option<Vec<u8>>,
+	pub src_len:   u64,
+	pub src_mtime: i64,
+	pub ts:        u64,
+}
+
+impl Record {
+	fn serialize(&self) -> String {
+		let mut s = sanitize(&self.to);
+		s.push('\t');
+		s.push_str(&sanitize(self.part_url.as_deref().unwrap_or("")));
+		s.push('\t');
+		s.push_str(&self.offset.to_string());
+		s.push('\t');
+		s.push_str(&self.bitmap.as_ref().map(|b| data_encoding::BASE32_NOPAD.encode(b)).unwrap_or_default());
+		s.push('\t');
+		s.push_str(&self.src_len.to_string());
+		s.push('\t');
+		s.push_str(&self.src_mtime.to_string());
+		s.push('\t');
+		s.push_str(&self.ts.to_string());
+		s
+	}
+
+	fn deserialize(line: &str) -> Option<Self> {
+		let parts: Vec<&str> = line.split('\t').collect();
+		if parts.len() != 7 {
+			return None;
+		}
+
+		Some(Self {
+			to: parts[0].to_owned(),
+			part_url: if parts[1].is_empty() { None } else { Some(parts[1].to_owned()) },
+			offset: parts[2].parse().ok()?,
+			bitmap: if parts[3].is_empty() {
+				None
+			} else {
+				data_encoding::BASE32_NOPAD.decode(parts[3].as_bytes()).ok()
+			},
+			src_len: parts[4].parse().ok()?,
+			src_mtime: parts[5].parse().ok()?,
+			ts: parts[6].parse().ok()?,
+		})
+	}
+}
+
+fn sanitize(s: &str) -> String { s.replace('\t', " ").replace('\n', " ") }
+
+/// Persistent resume store: a single file of tab-separated records, atomically rewritten.
+///
+/// ponytail: plain text store, last-writer-wins, no locking; ceiling is concurrent
+/// instances racing the rewrite (missed resume at worst), upgrade path = advisory lock.
+pub struct Store {
+	path: PathBuf,
+}
+
+impl Store {
+	pub fn at(path: impl Into<PathBuf>) -> Self { Self { path: path.into() } }
+
+	pub fn load(&self) -> HashMap<String, Record> {
+		let Ok(data) = fs::read_to_string(&self.path) else { return HashMap::new() };
+		data.lines().filter_map(Record::deserialize).map(|r| (r.to.clone(), r)).collect()
+	}
+
+	pub fn save(&self, records: &HashMap<String, Record>) -> io::Result<()> {
+		if let Some(parent) = self.path.parent() {
+			fs::create_dir_all(parent)?;
+		}
+
+		let tmp = self.path.with_extension("tmp");
+		let mut data = String::new();
+		for record in records.values() {
+			data.push_str(&record.serialize());
+			data.push('\n');
+		}
+
+		fs::write(&tmp, data)?;
+		fs::rename(&tmp, &self.path)?;
+		Ok(())
+	}
+
+	pub fn put(&self, to: &str, record: Record) -> io::Result<()> {
+		let mut records = self.load();
+		records.insert(to.to_owned(), record);
+		self.save(&records)
+	}
+
+	pub fn remove(&self, to: &str) -> io::Result<()> {
+		let mut records = self.load();
+		records.remove(to);
+		self.save(&records)
+	}
+
+	pub fn prune(&self) {
+		let mut records = self.load();
+		let now = now_secs();
+		records.retain(|_, r| now.saturating_sub(r.ts) < TTL_SECS);
+		let _ = self.save(&records);
+	}
+}
+
+impl Default for Store {
+	fn default() -> Self { Self::at(Xdg::state_dir().join("resume")) }
+}
+
+pub fn load() -> HashMap<String, Record> { Store::default().load() }
+
+pub fn put(to: &str, record: Record) -> io::Result<()> { Store::default().put(to, record) }
+
+pub fn remove(to: &str) -> io::Result<()> { Store::default().remove(to) }
+
+pub fn sig_from_stat(stat: &crate::stat::Stat) -> (u64, i64) {
+	let mtime = stat.mtime_dur().map(|d| d.as_nanos() as i64).unwrap_or(0);
+	(stat.len, mtime)
+}
+
+pub fn sig_from_metadata(meta: &fs::Metadata) -> (u64, i64) {
+	let mtime = meta
+		.modified()
+		.ok()
+		.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+		.map(|d| d.as_nanos() as i64)
+		.unwrap_or(0);
+	(meta.len(), mtime)
+}
+
+pub fn now_secs() -> u64 {
+	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::HashMap;
+
+	use super::*;
+	use crate::stat::Stat;
+
+	struct TempDir(std::path::PathBuf);
+
+	impl TempDir {
+		fn new(tag: &str) -> Self {
+			let path =
+				std::env::temp_dir().join(format!("yazi-resume-{tag}-{}-{}", std::process::id(), now_secs()));
+			std::fs::create_dir_all(&path).unwrap();
+			Self(path)
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+	}
+
+	fn record(to: &str, ts: u64) -> Record {
+		Record {
+			to: to.to_owned(),
+			part_url: Some(format!("{to}.part")),
+			offset: 0,
+			bitmap: Some(vec![0b1010_1010]),
+			src_len: 4096,
+			src_mtime: 1_700_000_000_000_000_000,
+			ts,
+		}
+	}
+
+	// T2: std Metadata sig and Stat sig agree for the same file (cross-layer consistency).
+	#[test]
+	fn sig_consistency() {
+		let dir = TempDir::new("sig");
+		let file = dir.0.join("f");
+		std::fs::write(&file, b"payload").unwrap();
+
+		let meta = std::fs::metadata(&file).unwrap();
+		let sig_meta = sig_from_metadata(&meta);
+		let stat = Stat::new("f", meta);
+
+		assert_eq!(sig_meta, sig_from_stat(&stat));
+	}
+
+	// T3: roundtrip preserves every field; remove drops the key.
+	#[test]
+	fn store_roundtrip_and_remove() {
+		let dir = TempDir::new("rt");
+		let store = Store::at(dir.0.join("resume"));
+
+		let rec = record("file:///a", now_secs());
+		store.put("file:///a", rec.clone()).unwrap();
+		assert_eq!(store.load().get("file:///a"), Some(&rec));
+
+		store.remove("file:///a").unwrap();
+		assert!(store.load().is_empty());
+	}
+
+	// T3: a corrupt/garbage store parses to no records and never panics.
+	#[test]
+	fn store_corrupt_is_absent() {
+		let dir = TempDir::new("corrupt");
+		let path = dir.0.join("resume");
+		std::fs::write(&path, "garbage\nshort\trow\n").unwrap();
+
+		assert!(Store::at(&path).load().is_empty());
+	}
+
+	// T3: atomic rewrite leaves the final file and no stray .tmp sibling.
+	#[test]
+	fn store_atomic_no_stray_tmp() {
+		let dir = TempDir::new("atomic");
+		let path = dir.0.join("resume");
+		let store = Store::at(&path);
+
+		store.put("a", record("a", now_secs())).unwrap();
+		assert!(path.exists());
+		assert!(!dir.0.join("resume.tmp").exists());
+	}
+
+	// T3: TTL prune drops stale records, keeps fresh ones.
+	#[test]
+	fn store_prune_ttl() {
+		let dir = TempDir::new("prune");
+		let store = Store::at(dir.0.join("resume"));
+
+		let now = now_secs();
+		let mut records = HashMap::new();
+		records.insert("old".to_owned(), record("old", now.saturating_sub(TTL_SECS + 1)));
+		records.insert("fresh".to_owned(), record("fresh", now));
+		store.save(&records).unwrap();
+
+		store.prune();
+		let loaded = store.load();
+		assert!(!loaded.contains_key("old"));
+		assert!(loaded.contains_key("fresh"));
+	}
+}

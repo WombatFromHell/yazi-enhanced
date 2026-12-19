@@ -1,6 +1,7 @@
 use std::{io::{self, ErrorKind}, marker::PhantomData, pin::pin, sync::atomic::{AtomicU64, Ordering}, time::Duration};
 
 use futures::TryStreamExt;
+use parking_lot::Mutex;
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, select, sync::mpsc};
 use yazi_fs::{engine::{Attrs, FileBuilder, Transit}, identity::Sameness, stat::{Stat, StatMode}};
 use yazi_macro::ok_or_not_found;
@@ -17,6 +18,7 @@ pub(crate) struct Copier<E> {
 	replace: bool,
 
 	acc:     AtomicU64,
+	bitmap:  Mutex<Vec<u8>>,
 	tx:      mpsc::Sender<io::Result<u64>>,
 	_engine: PhantomData<fn() -> E>,
 }
@@ -27,8 +29,16 @@ where
 {
 	pub(crate) fn spawn(from: UrlBuf, to: UrlBuf, attrs: Attrs, replace: bool) -> Transit {
 		let (tx, rx) = mpsc::channel(20);
-		let copier =
-			Self { from, to, attrs, replace, acc: AtomicU64::new(0), tx, _engine: PhantomData };
+		let copier = Self {
+			from,
+			to,
+			attrs,
+			replace,
+			acc: AtomicU64::new(0),
+			bitmap: Mutex::new(Vec::new()),
+			tx,
+			_engine: PhantomData,
+		};
 
 		Transit::new(rx, tokio::spawn(copier.watch()))
 	}
@@ -87,8 +97,37 @@ where
 		// Replace links and unverified aliases only after copying successfully.
 		let dst = if self.replace { self.to.as_cow() } else { self.destination().await? };
 		let mut successor = Successor::new(&dst).await?;
-		self.copy_start(src, &mut successor, stat).await?;
-		successor.replace(&dst).await.map(|_| ())
+		let result = self.copy_start(src, &mut successor, stat).await;
+
+		match result {
+			Ok(()) => {
+				if yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+					let _ = yazi_fs::resume::remove(&self.to.to_string());
+				}
+				successor.replace(&dst).await.map(|_| ())
+			}
+			Err(e)
+				if e.kind() == ErrorKind::Interrupted
+					&& yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) =>
+			{
+				let part_url = successor.retain();
+				let bitmap = self.bitmap.lock().clone();
+				let (_, src_mtime) = yazi_fs::resume::sig_from_stat(&stat);
+				let record = yazi_fs::resume::Record {
+					to: self.to.to_string(),
+					part_url: Some(part_url.to_string()),
+					offset: 0,
+					bitmap: Some(bitmap),
+					src_len: stat.len,
+					src_mtime,
+					ts: yazi_fs::resume::now_secs(),
+				};
+				let to = record.to.clone();
+				let _ = yazi_fs::resume::put(&to, record);
+				Err(e)
+			}
+			Err(e) => Err(e),
+		}
 	}
 
 	async fn prepare(&self) -> io::Result<Sameness> {
@@ -192,7 +231,18 @@ where
 			)));
 		}
 
+		self.mark_chunk(i);
 		Ok(())
+	}
+
+	fn mark_chunk(&self, i: u64) {
+		let mut bitmap = self.bitmap.lock();
+		let byte_idx = (i / 8) as usize;
+		let bit_idx = (i % 8) as usize;
+		if byte_idx >= bitmap.len() {
+			bitmap.resize(byte_idx + 1, 0);
+		}
+		bitmap[byte_idx] |= 1 << bit_idx;
 	}
 
 	async fn copy_buffered(

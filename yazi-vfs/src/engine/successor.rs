@@ -59,4 +59,29 @@ impl Successor {
 
 		Ok(to)
 	}
+
+	pub fn retain(self) -> UrlBuf {
+		let Self { file, url } = self;
+		drop(file);
+		DropGuard::dismiss(url)
+	}
+
+	pub async fn new_deterministic(to: impl AsUrl, key: &str) -> io::Result<Self> {
+		let parent = to.as_url().parent().ok_or(io::ErrorKind::InvalidInput)?;
+		let url = parent.try_join(format!(".{key}.yazitmp"))?;
+
+		let file = Demand::default()
+			.create(true)
+			.write(true)
+			.attrs(StatMode::T_FILE | StatMode::U_READ | StatMode::U_WRITE)
+			.open(&url)
+			.await?;
+
+		Ok(Self {
+			file,
+			url: DropGuard::new(url, |u| {
+				tokio::spawn(async move { _ = engine::remove_file(u).await });
+			}),
+		})
+	}
 }

@@ -5,7 +5,7 @@ use hashbrown::HashSet;
 use parking_lot::RwLock;
 use tokio::{io::{self, ErrorKind::NotFound}, sync::mpsc};
 use yazi_dds::Pump;
-use yazi_fs::{Cwd, FsUrl, engine::{Engine, local::Local}, ok_or_not_found, stat::Stat};
+use yazi_fs::{Cwd, FsHash128, FsUrl, engine::{Engine, local::Local}, ok_or_not_found, stat::Stat};
 use yazi_macro::{defer, ok_or_not_found, warn};
 use yazi_shared::{id::Id, url::{AsUrl, UrlBuf}};
 use yazi_shim::io::ErrorExt;
@@ -384,7 +384,9 @@ impl File {
 		let stat = task.stat.unwrap();
 
 		let cache = ctx!(task, task.target.cache_entry(), "Cannot determine cache path")?;
-		let successor = ctx!(task, Successor::new(&cache).await, "Cannot determine download cache")?;
+		let key = cache.as_url().hash_u128().to_string();
+		let successor =
+			ctx!(task, Successor::new_deterministic(&cache, &key).await, "Cannot determine download cache")?;
 
 		let rx = ctx!(task, engine::copy(&task.target, &successor, stat, false).await)?;
 		match rx.total_with(|n| self.ops.out(task.id, FileOutDownloadDo::Adv(n))).await {
@@ -433,8 +435,9 @@ impl File {
 		let stamp = ctx!(task, Stamp::read(&task.target).await)?;
 		ctx!(task, stamp.validate(stat, task.target.as_url()))?;
 
+		let key = task.target.hash_u128().to_string();
 		let successor =
-			ctx!(task, Successor::new(&task.target).await, "Cannot determine temporary upload path")?;
+			ctx!(task, Successor::new_deterministic(&task.target, &key).await, "Cannot determine temporary upload path")?;
 		let rx = ctx!(task, engine::copy(cache, &successor, stat.mode, false).await)?;
 		ctx!(task, rx.total_with(|n| self.ops.out(task.id, FileOutUploadDo::Adv(n))).await)?;
 
