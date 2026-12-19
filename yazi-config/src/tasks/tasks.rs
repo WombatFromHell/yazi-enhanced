@@ -15,4 +15,5 @@ pub struct Tasks {
 	pub image_bound: [u16; 2],
 
 	pub suppress_preload: bool,
+	pub partial_resume:   bool,
 }

@@ -46,10 +46,15 @@ pub fn try_init(merge: bool) -> anyhow::Result<()> {
 		theme = theme.deserialize_over("")?;
 	}
 
+	let partial_resume = yazi.tasks.partial_resume;
+
 	YAZI.init(yazi);
 	KEYMAP.init(keymap);
 	VFS.init(vfs);
 	THEME.init(theme.reshape(false));
+
+	yazi_shared::PARTIAL_RESUME.store(partial_resume, std::sync::atomic::Ordering::Relaxed);
+
 	Ok(())
 }
 
