@@ -68,14 +68,19 @@ impl Copier {
 	pub(crate) fn work(mut self) -> io::Result<u64> {
 		let replacement = self.prepare()?;
 
-		loop {
+		let result = loop {
 			self.tx.ensure_open()?;
 
 			match self.copy() {
 				Err(e) if self.retry(&e) => self.reset()?,
-				r => break r?,
+				r => break r,
 			}
-		}
+		};
+
+		#[cfg(unix)]
+		self.record_result(&result);
+
+		result?;
 
 		if let Some((successor, to)) = replacement {
 			successor.replace(to)?;
@@ -107,5 +112,131 @@ impl Copier {
 		}
 
 		Ok(None)
+	}
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{path::PathBuf, sync::{Mutex, OnceLock, atomic::Ordering}, time::Duration};
+
+	use super::*;
+
+	// Serializes the tests that touch the process-global resume store or flag.
+	static GUARD: Mutex<()> = Mutex::new(());
+	static STATE: OnceLock<PathBuf> = OnceLock::new();
+
+	/// Isolates the resume store: points XDG_STATE_HOME at a test dir before the first
+	/// Xdg::state_dir() access locks it in.
+	fn state() -> PathBuf {
+		STATE
+			.get_or_init(|| {
+				let dir =
+					std::env::temp_dir().join(format!("yazi-fs-copier-resume-{}", std::process::id()));
+				let _ = std::fs::remove_dir_all(&dir);
+				std::fs::create_dir_all(&dir).unwrap();
+				unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
+				dir
+			})
+			.clone()
+	}
+
+	fn test_dir(tag: &str) -> PathBuf {
+		let dir = state().join(tag);
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	fn payload(len: u64) -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() }
+
+	fn key(path: &std::path::Path) -> String { path.to_string_lossy().into_owned() }
+
+	fn seed(dir: &std::path::Path, len: u64) -> (std::path::PathBuf, std::path::PathBuf) {
+		let (src, dst) = (dir.join("src"), dir.join("dst"));
+		std::fs::write(&src, payload(len)).unwrap();
+		(src, dst)
+	}
+
+	// I4: seeded resume — a validated prefix + record lets the sequential mechanisms
+	// continue from the recorded offset; the record is cleared on success.
+	#[test]
+	fn seeded_resume() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("seeded");
+		let len = 64 * 1024;
+		let (src, dst) = seed(&dir, len);
+		let sig = crate::resume::sig_from_metadata(&std::fs::metadata(&src).unwrap());
+
+		// dst: valid 8KB prefix; the record covers exactly it.
+		let offset = 8 * 1024;
+		std::fs::write(&dst, &payload(len)[..offset as usize]).unwrap();
+
+		let k = key(&dst);
+		crate::resume::put(&k, crate::resume::Record {
+			to: k.clone(),
+			part_url: None,
+			offset,
+			bitmap: None,
+			src_len: sig.0,
+			src_mtime: sig.1,
+			ts: crate::resume::now_secs(),
+		})
+		.unwrap();
+
+		let (_tx, rx) = mpsc::channel(20);
+		let result = Copier::new(&src, &dst, Attrs::default(), false, _tx).unwrap().work();
+		drop(rx);
+
+		assert!(result.is_ok(), "{result:?}");
+		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
+		assert!(crate::resume::load().is_empty(), "record cleared on success");
+	}
+
+	// I5: cancel mid-copy — the record carries the true written offset (dst IS the
+	// partial); re-issue resumes from it and completes the transfer.
+	#[test]
+	fn cancel_records_offset_then_resumes() {
+		let _guard = GUARD.lock();
+		yazi_shared::PARTIAL_RESUME.store(true, Ordering::Relaxed);
+
+		let dir = test_dir("cancel");
+		let len = 64 * 1024 * 1024;
+		let (src, dst) = seed(&dir, len);
+		let (src_run, dst_run) = (src.clone(), dst.clone());
+
+		let (tx, rx) = mpsc::channel(20);
+		let handle = std::thread::spawn(move || {
+			Copier::new(src_run, dst_run, Attrs::default(), false, tx).unwrap().work()
+		});
+
+		// Cancel once the copy is observably underway (dst has grown past zero).
+		let mut part = None;
+		for _ in 0..2500 {
+			part = std::fs::metadata(&dst).map(|m| m.len()).ok().filter(|n| *n > 0);
+			if part.is_some() {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		let part_len = part.expect("copy never started");
+		drop(rx);
+
+		let result = handle.join().unwrap();
+		assert!(matches!(result, Err(ref e) if e.kind() == ErrorKind::Interrupted), "{result:?}");
+
+		let record = crate::resume::load().get(&key(&dst)).cloned().expect("interrupt recorded");
+		assert!(record.offset > 0 && record.offset <= len, "offset {} in (0, {len}]", record.offset);
+		assert_eq!(std::fs::metadata(&dst).unwrap().len(), record.offset, "dst frozen at the offset");
+
+		// Re-issue: resumes from the recorded offset and completes.
+		let (_tx, rx) = mpsc::channel(20);
+		let result = Copier::new(&src, &dst, Attrs::default(), false, _tx).unwrap().work();
+		drop(rx);
+
+		assert!(result.is_ok(), "{result:?}");
+		assert_eq!(std::fs::read(&dst).unwrap(), payload(len));
+		assert!(crate::resume::load().is_empty(), "record cleared on success");
 	}
 }

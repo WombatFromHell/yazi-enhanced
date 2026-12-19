@@ -1,4 +1,4 @@
-use std::{fs::{File, Metadata, Permissions}, io::{self, ErrorKind}, os::unix::fs::{MetadataExt, PermissionsExt}};
+use std::{fs::{self, File, Metadata, Permissions}, io::{self, ErrorKind, Seek, SeekFrom}, os::unix::fs::{MetadataExt, PermissionsExt}, sync::atomic::Ordering};
 
 use yazi_shim::tokio::SenderExt;
 
@@ -56,5 +56,101 @@ impl Copier {
 		}
 
 		Ok(())
+	}
+
+	pub(super) fn key(&self) -> String { self.to.to_string_lossy().into_owned() }
+
+	/// Stat-level resume validation: a valid record yields its offset, letting the
+	/// sequential mechanisms continue from it; anything unusable is discarded. The
+	/// content probe runs later (probe_resume), once the destination is open.
+	pub(super) fn resume_offset(&self, src: &Metadata) -> u64 {
+		if !yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+			return 0;
+		}
+
+		let key = self.key();
+		let records = crate::resume::load();
+		let Some(record) = records.get(&key) else {
+			return 0;
+		};
+
+		let sig = crate::resume::sig_from_metadata(src);
+		let dst_len = fs::metadata(&self.to).map(|m| m.len()).unwrap_or(0);
+		let valid = record.bitmap.is_none()
+			&& record.offset > 0
+			&& record.offset <= src.len()
+			&& record.src_len == src.len()
+			&& (record.src_len, record.src_mtime) == sig
+			&& dst_len == record.offset;
+
+		if !valid {
+			let _ = crate::resume::remove(&key);
+			return 0;
+		}
+
+		record.offset
+	}
+
+	/// Content probe (stale-attr-cache defense): the written prefix of the destination
+	/// must match the source at both ends; a same-length rewrite that an attribute cache
+	/// can hide fails here. Mismatch truncates and falls back to a full copy; success
+	/// positions both handles at the offset.
+	pub(super) fn probe_resume(&self, src: &mut File, dst: &mut File, offset: u64) -> u64 {
+		if offset == 0 {
+			return 0;
+		}
+
+		let head = crate::resume::PROBE_WINDOW.min(offset);
+		let mut windows = vec![(0, head)];
+		if offset > crate::resume::PROBE_WINDOW {
+			windows.push((offset - crate::resume::PROBE_WINDOW, crate::resume::PROBE_WINDOW));
+		}
+
+		if !crate::resume::probe(src, dst, &windows) {
+			let _ = crate::resume::remove(&self.key());
+			let _ = dst.set_len(0);
+			let _ = src.seek(SeekFrom::Start(0));
+			let _ = dst.seek(SeekFrom::Start(0));
+			return 0;
+		}
+
+		let _ = src.seek(SeekFrom::Start(offset));
+		let _ = dst.seek(SeekFrom::Start(offset));
+		offset
+	}
+
+	/// Record management around one copy attempt (opt-in): success clears the record;
+	/// an interrupt stores the true written offset — for the legacy copier the
+	/// destination itself is the partial.
+	pub(super) fn record_result(&self, result: &io::Result<()>) {
+		if !yazi_shared::PARTIAL_RESUME.load(Ordering::Relaxed) {
+			return;
+		}
+
+		match result {
+			Ok(()) => {
+				let _ = crate::resume::remove(&self.key());
+			}
+			Err(e) if e.kind() == ErrorKind::Interrupted => {
+				let offset = self.progress.written();
+				if offset == 0 {
+					return;
+				}
+
+				let sig =
+					fs::metadata(&self.from).map(|m| crate::resume::sig_from_metadata(&m)).unwrap_or((0, 0));
+				let key = self.key();
+				let _ = crate::resume::put(&key, crate::resume::Record {
+					to: key.clone(),
+					part_url: None,
+					offset,
+					bitmap: None,
+					src_len: sig.0,
+					src_mtime: sig.1,
+					ts: crate::resume::now_secs(),
+				});
+			}
+			_ => {}
+		}
 	}
 }

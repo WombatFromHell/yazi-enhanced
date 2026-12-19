@@ -14,8 +14,14 @@ impl Default for Progress {
 }
 
 impl Progress {
-	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[cfg(unix)]
 	pub(super) fn written(&self) -> u64 { self.written }
+
+	#[cfg(unix)]
+	pub(super) fn resume(&mut self, offset: u64, tx: &mpsc::Sender<io::Result<u64>>) {
+		self.written = offset;
+		self.report(tx);
+	}
 
 	pub(super) fn remaining(&self) -> u64 { self.written.saturating_sub(self.reported) }
 

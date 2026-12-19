@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, io, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, io::{self, Read, Seek, SeekFrom}, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 
 use crate::Xdg;
 
@@ -23,7 +23,9 @@ impl Record {
 		s.push('\t');
 		s.push_str(&self.offset.to_string());
 		s.push('\t');
-		s.push_str(&self.bitmap.as_ref().map(|b| data_encoding::BASE32_NOPAD.encode(b)).unwrap_or_default());
+		s.push_str(
+			&self.bitmap.as_ref().map(|b| data_encoding::BASE32_NOPAD.encode(b)).unwrap_or_default(),
+		);
 		s.push('\t');
 		s.push_str(&self.src_len.to_string());
 		s.push('\t');
@@ -40,22 +42,22 @@ impl Record {
 		}
 
 		Some(Self {
-			to: parts[0].to_owned(),
-			part_url: if parts[1].is_empty() { None } else { Some(parts[1].to_owned()) },
-			offset: parts[2].parse().ok()?,
-			bitmap: if parts[3].is_empty() {
+			to:        parts[0].to_owned(),
+			part_url:  if parts[1].is_empty() { None } else { Some(parts[1].to_owned()) },
+			offset:    parts[2].parse().ok()?,
+			bitmap:    if parts[3].is_empty() {
 				None
 			} else {
 				data_encoding::BASE32_NOPAD.decode(parts[3].as_bytes()).ok()
 			},
-			src_len: parts[4].parse().ok()?,
+			src_len:   parts[4].parse().ok()?,
 			src_mtime: parts[5].parse().ok()?,
-			ts: parts[6].parse().ok()?,
+			ts:        parts[6].parse().ok()?,
 		})
 	}
 }
 
-fn sanitize(s: &str) -> String { s.replace('\t', " ").replace('\n', " ") }
+fn sanitize(s: &str) -> String { s.replace(['\t', '\n'], " ") }
 
 /// Persistent resume store: a single file of tab-separated records, atomically rewritten.
 ///
@@ -98,7 +100,9 @@ impl Store {
 
 	pub fn remove(&self, to: &str) -> io::Result<()> {
 		let mut records = self.load();
-		records.remove(to);
+		if records.remove(to).is_none() {
+			return Ok(());
+		}
 		self.save(&records)
 	}
 
@@ -151,9 +155,36 @@ pub fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Content probe at resume (stale-attr-cache defense): compares src against the
+/// retained part at `windows` — (offset, len) pairs over regions the part is known
+/// to hold valid data for. The sig is the pre-filter; the probe catches same-length
+/// rewrites that an attribute cache can hide. A mismatch means full copy.
+pub fn probe(
+	src: &mut (impl Read + Seek),
+	part: &mut (impl Read + Seek),
+	windows: &[(u64, u64)],
+) -> bool {
+	windows.iter().all(|&(off, len)| {
+		let len = (len as usize).min(PROBE_WINDOW as usize);
+		if len == 0 {
+			return true;
+		}
+
+		let mut a = vec![0; len];
+		let mut b = vec![0; len];
+		src.seek(SeekFrom::Start(off)).is_ok()
+			&& part.seek(SeekFrom::Start(off)).is_ok()
+			&& src.read_exact(&mut a).is_ok()
+			&& part.read_exact(&mut b).is_ok()
+			&& a == b
+	})
+}
+
+pub const PROBE_WINDOW: u64 = 4096;
+
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
+	use std::{collections::HashMap, io::{Seek, Write}};
 
 	use super::*;
 	use crate::stat::Stat;
@@ -162,8 +193,11 @@ mod tests {
 
 	impl TempDir {
 		fn new(tag: &str) -> Self {
-			let path =
-				std::env::temp_dir().join(format!("yazi-resume-{tag}-{}-{}", std::process::id(), now_secs()));
+			let path = std::env::temp_dir().join(format!(
+				"yazi-resume-{tag}-{}-{}",
+				std::process::id(),
+				now_secs()
+			));
 			std::fs::create_dir_all(&path).unwrap();
 			Self(path)
 		}
@@ -281,5 +315,50 @@ mod tests {
 		let loaded = store.load();
 		assert!(!loaded.contains_key("old"));
 		assert!(loaded.contains_key("fresh"));
+	}
+
+	// T5: content probe — match; 1-byte diffs in each window; short file; empty windows.
+	#[test]
+	fn probe_windows() {
+		let dir = TempDir::new("probe");
+		let (src, part) = (dir.0.join("src"), dir.0.join("part"));
+		let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+		std::fs::write(&src, &data).unwrap();
+
+		let mut s = std::fs::File::open(&src).unwrap();
+		let mut p = std::fs::File::open(&src).unwrap(); // identical content: match
+		assert!(probe(&mut s, &mut p, &[(0, 4096), (4096, 4096)]));
+
+		// 1-byte diff at the end of the head window.
+		std::fs::write(&part, &data).unwrap();
+		let mut part_file = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+		part_file.seek(std::io::SeekFrom::Start(4095)).unwrap();
+		part_file.write_all(&[0u8]).unwrap();
+		drop(part_file);
+		let mut s = std::fs::File::open(&src).unwrap();
+		let mut p = std::fs::File::open(&part).unwrap();
+		assert!(!probe(&mut s, &mut p, &[(0, 4096)]), "head-window diff caught");
+
+		// 1-byte diff at the start of the tail window.
+		std::fs::write(&part, &data).unwrap();
+		let mut part_file = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+		part_file.seek(std::io::SeekFrom::Start(4096)).unwrap();
+		part_file.write_all(&[0u8]).unwrap();
+		drop(part_file);
+		let mut s = std::fs::File::open(&src).unwrap();
+		let mut p = std::fs::File::open(&part).unwrap();
+		assert!(!probe(&mut s, &mut p, &[(4096, 4096)]), "tail-window diff caught");
+
+		// File shorter than the window: short read fails the probe.
+		let short = dir.0.join("short");
+		std::fs::write(&short, &data[..100]).unwrap();
+		let mut s = std::fs::File::open(&src).unwrap();
+		let mut p = std::fs::File::open(&short).unwrap();
+		assert!(!probe(&mut s, &mut p, &[(0, 4096)]));
+
+		// Empty windows: nothing to compare, vacuously true.
+		let mut s = std::fs::File::open(&src).unwrap();
+		let mut p = std::fs::File::open(&src).unwrap();
+		assert!(probe(&mut s, &mut p, &[]));
 	}
 }

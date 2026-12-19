@@ -6,10 +6,16 @@ use super::Copier;
 
 impl Copier {
 	pub(super) fn copy(&mut self) -> io::Result<()> {
-		let src = self.open_src()?;
+		let mut src = self.open_src()?;
 		let meta = Self::file_meta(&src)?;
 
-		let dst = self.open_dst(&meta)?;
+		let offset = self.resume_offset(&meta);
+		let mut dst = self.open_dst(&meta, offset)?;
+
+		let offset = self.probe_resume(&mut src, &mut dst, offset);
+		if offset > 0 {
+			self.progress.resume(offset, &self.tx);
+		}
 
 		self.copy_buffered(&src, &dst)?;
 		self.apply_times(&dst)
@@ -50,7 +56,7 @@ impl Copier {
 		OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&self.from)
 	}
 
-	fn open_dst(&self, src: &Metadata) -> io::Result<File> {
+	fn open_dst(&self, src: &Metadata, offset: u64) -> io::Result<File> {
 		self.tx.ensure_open()?;
 
 		let dst = OpenOptions::new()
@@ -62,7 +68,9 @@ impl Copier {
 
 		let dst_meta = Self::ensure_distinct(src, &dst)?;
 
-		dst.set_len(0)?;
+		if offset == 0 {
+			dst.set_len(0)?;
+		}
 		self.apply_perms(src.mode(), Some(dst_meta.mode()), |p| dst.set_permissions(p))?;
 
 		Ok(dst)
