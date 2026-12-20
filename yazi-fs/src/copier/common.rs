@@ -6,7 +6,7 @@ use super::Copier;
 
 /// Sync window for `pace`.
 #[cfg(all(unix, not(target_os = "macos")))]
-const PACE_WINDOW: u64 = 32 * 1024 * 1024;
+pub(super) const PACE_WINDOW: u64 = 32 * 1024 * 1024;
 
 impl Copier {
 	pub(super) fn perm(&self, src: u32) -> u32 {
@@ -41,11 +41,13 @@ impl Copier {
 		}
 	}
 
-	/// Bounds the kernel's dirty-page backlog: network mounts (CIFS/NFS) flush dirty
-	/// pages on close, so an unpaced copy can leave gigabytes for the kernel to drain
-	/// at process exit — a 20–30s quit stall. Syncing each window keeps that backlog,
-	/// and any exit-time flush, chunk-sized. Filesystems that cannot sync skip pacing.
-	#[cfg(all(unix, not(target_os = "macos")))]
+	/// Bounds the kernel's dirty-page backlog on filesystems without a pipelined
+	/// `sync_file_range` pace (see `linux.rs`): network mounts (CIFS/NFS) flush
+	/// dirty pages on close, so an unpaced copy can leave gigabytes for the kernel
+	/// to drain at process exit — a 20–30s quit stall. Syncing each window keeps
+	/// that backlog, and any exit-time flush, chunk-sized. Filesystems that cannot
+	/// sync skip pacing.
+	#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
 	pub(super) fn pace(&self, dst: &File, synced: &mut u64) -> io::Result<()> {
 		let written = self.progress.written();
 		if written - *synced < PACE_WINDOW {

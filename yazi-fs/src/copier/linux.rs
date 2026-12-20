@@ -1,15 +1,26 @@
-use std::{fs::{File, Metadata, OpenOptions}, io::{self, Read, Write}, os::unix::fs::{MetadataExt, OpenOptionsExt}, ptr, sync::atomic::{AtomicBool, AtomicU8, Ordering}, thread, time::Duration};
+use std::{fs::{File, Metadata, OpenOptions}, io::{self, Read, Write}, os::unix::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawFd}, ptr, sync::atomic::{AtomicBool, AtomicU8, Ordering}, thread, time::Duration};
 
 use rustix::io::Errno;
 use yazi_shim::tokio::SenderExt;
 
-use super::Copier;
+use super::{Copier, PACE_WINDOW};
 
 // Copy in 32 MiB chunks to avoid blocking the kernel for too long on large files.
 const COPY_CHUNK: usize = 32 * 1024 * 1024;
 
 // 0 = not probed, 1 = available, 2 = unavailable.
 static COPY_RANGE: AtomicU8 = AtomicU8::new(0);
+
+// 0 = not probed, 1 = available, 2 = unavailable.
+static SFR: AtomicU8 = AtomicU8::new(0);
+
+/// Pipelined writeback state: `start` is the copy's base offset, `kicked` the
+/// offset writeback has been initiated up to. Each window is kicked, then the
+/// previous one waited, bounding the dirty backlog to two windows.
+pub(super) struct Pace {
+	start:  u64,
+	kicked: u64,
+}
 
 impl Copier {
 	pub(super) fn copy(&mut self) -> io::Result<()> {
@@ -25,15 +36,24 @@ impl Copier {
 		}
 
 		// Virtual files may report zero length while still containing data: use buffered reads for them.
-		if meta.len() == 0 {
-			self.copy_buffered(&src, &dst)
-		} else if self.copy_range(&src, &dst)? {
-			Ok(())
-		} else if self.copy_sendfile(&src, &dst)? {
-			Ok(())
-		} else {
-			self.copy_buffered(&src, &dst)
-		}?;
+		let result = (|| {
+			if meta.len() == 0 {
+				self.copy_buffered(&src, &dst)
+			} else if self.copy_range(&src, &dst)? {
+				Ok(())
+			} else if self.copy_sendfile(&src, &dst)? {
+				Ok(())
+			} else {
+				self.copy_buffered(&src, &dst)
+			}
+		})();
+
+		// record_result stores progress.written() as the resume offset on an interrupt;
+		// flush first so the offset never claims bytes the server has not received.
+		if result.is_err() {
+			let _ = dst.sync_data();
+		}
+		result?;
 
 		self.apply_times(&dst)
 	}
@@ -45,7 +65,7 @@ impl Copier {
 		}
 
 		let start = self.progress.written();
-		let mut synced = start;
+		let mut pace = Pace { start, kicked: start };
 		loop {
 			self.tx.ensure_open()?;
 
@@ -56,10 +76,13 @@ impl Copier {
 			}
 
 			match result {
-				Ok(0) => return Ok(self.progress.written() > start),
+				Ok(0) => {
+					Self::pace_flush(dst)?;
+					return Ok(self.progress.written() > start);
+				}
 				Ok(n) => {
 					self.progress.advance(n, &self.tx);
-					self.pace(dst, &mut synced)?;
+					self.pace(dst, &mut pace)?;
 				}
 				Err(e) if e == Errno::OVERFLOW => return Ok(false),
 				Err(e) if self.progress.written() == start && Self::copy_range_fallback(e, avail) => {
@@ -120,15 +143,18 @@ impl Copier {
 		}
 
 		let start = self.progress.written();
-		let mut synced = start;
+		let mut pace = Pace { start, kicked: start };
 		loop {
 			self.tx.ensure_open()?;
 
 			match rustix::fs::sendfile(dst, src, None, COPY_CHUNK) {
-				Ok(0) => return Ok(true),
+				Ok(0) => {
+					Self::pace_flush(dst)?;
+					return Ok(true);
+				}
 				Ok(n) => {
 					self.progress.advance(n, &self.tx);
-					self.pace(dst, &mut synced)?;
+					self.pace(dst, &mut pace)?;
 				}
 				Err(e) if e == Errno::OVERFLOW => return Ok(false),
 				Err(e) if self.progress.written() == start => match e {
@@ -146,13 +172,17 @@ impl Copier {
 
 	fn copy_buffered(&mut self, mut src: &File, mut dst: &File) -> io::Result<()> {
 		let mut buf = [0; 128 * 1024];
-		let mut synced = self.progress.written();
+		let start = self.progress.written();
+		let mut pace = Pace { start, kicked: start };
 
 		loop {
 			self.tx.ensure_open()?;
 
 			let n = match src.read(&mut buf) {
-				Ok(0) => return Ok(()),
+				Ok(0) => {
+					Self::pace_flush(dst)?;
+					return Ok(());
+				}
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
 				Err(e) => return Err(e),
@@ -171,9 +201,83 @@ impl Copier {
 
 				remaining = &remaining[n..];
 				self.progress.advance(n, &self.tx);
-				self.pace(dst, &mut synced)?;
+				self.pace(dst, &mut pace)?;
 			}
 		}
+	}
+
+	/// Bounds the dirty-page backlog with a pipelined `sync_file_range`: kick the
+	/// window just filled, then wait the previous one so writeback overlaps the
+	/// writer. A 2×window backlog drains in well under a second at the mount's
+	/// real rate, keeping any exit-time flush small. Denial of the syscall falls
+	/// back to blocking `sync_data`, cached like `COPY_RANGE`.
+	pub(super) fn pace(&self, dst: &File, pace: &mut Pace) -> io::Result<()> {
+		let written = self.progress.written();
+		if written - pace.kicked < PACE_WINDOW {
+			return Ok(());
+		}
+
+		if SFR.load(Ordering::Relaxed) == 2 {
+			return Self::pace_sync(dst, pace, written);
+		}
+
+		let kick = pace.kicked;
+		pace.kicked = kick + PACE_WINDOW;
+
+		match Self::sfr(dst, kick, libc::SYNC_FILE_RANGE_WRITE) {
+			Ok(()) => {}
+			Err(e) if Self::sfr_unsupported(&e) => return Self::pace_sync(dst, pace, written),
+			Err(e) => return Err(e),
+		}
+
+		if kick > pace.start {
+			match Self::sfr(
+				dst,
+				kick - PACE_WINDOW,
+				libc::SYNC_FILE_RANGE_WAIT_BEFORE
+					| libc::SYNC_FILE_RANGE_WRITE
+					| libc::SYNC_FILE_RANGE_WAIT_AFTER,
+			) {
+				Ok(()) => {}
+				Err(e) if Self::sfr_unsupported(&e) => return Self::pace_sync(dst, pace, written),
+				Err(e) => return Err(e),
+			}
+		}
+
+		Ok(())
+	}
+
+	/// Makes the copy durable at EOF, so the resume offset and the destination
+	/// length agree once the file is closed.
+	fn pace_flush(dst: &File) -> io::Result<()> { dst.sync_data().or_else(Self::skip_attrs) }
+
+	fn pace_sync(dst: &File, pace: &mut Pace, written: u64) -> io::Result<()> {
+		pace.kicked = written;
+		dst.sync_data().or_else(Self::skip_attrs)
+	}
+
+	fn sfr(dst: &File, offset: u64, flags: libc::c_uint) -> io::Result<()> {
+		let ret = unsafe {
+			libc::sync_file_range(
+				dst.as_raw_fd(),
+				offset as libc::off64_t,
+				PACE_WINDOW as libc::off64_t,
+				flags,
+			)
+		};
+		if ret == 0 {
+			return Ok(());
+		}
+
+		let error = io::Error::last_os_error();
+		if Self::sfr_unsupported(&error) {
+			SFR.store(2, Ordering::Relaxed);
+		}
+		Err(error)
+	}
+
+	fn sfr_unsupported(error: &io::Error) -> bool {
+		matches!(error.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP))
 	}
 
 	fn open_src(&self) -> io::Result<File> {
