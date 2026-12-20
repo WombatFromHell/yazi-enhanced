@@ -195,7 +195,13 @@ impl Copier {
 
 	fn open_dst(&self, src: &Metadata, offset: u64) -> io::Result<File> {
 		let mut options = OpenOptions::new();
-		options.write(true).create(true).mode(self.perm(src.mode())).custom_flags(libc::O_NONBLOCK);
+		// read(true): probe_resume verifies the retained prefix through this handle.
+		options
+			.read(true)
+			.write(true)
+			.create(true)
+			.mode(self.perm(src.mode()))
+			.custom_flags(libc::O_NONBLOCK);
 
 		let dst = loop {
 			self.tx.ensure_open()?;

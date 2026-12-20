@@ -62,6 +62,7 @@ impl Copier {
 		self.tx.ensure_open()?;
 
 		let dst = OpenOptions::new()
+			.read(true)
 			.write(true)
 			.create(true)
 			.mode(self.perm(src.mode()))
