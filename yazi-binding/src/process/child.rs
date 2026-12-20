@@ -175,6 +175,27 @@ impl UserData for Child {
 			Ok(_) => true.into_lua_multi(lua),
 			Err(e) => (false, Error::from(e)).into_lua_multi(lua),
 		});
+		methods.add_method_mut("terminate", |lua, me, ()| {
+			#[cfg(unix)]
+			{
+				use rustix::process::{Pid, Signal, kill_process};
+				match me.inner.id().and_then(|id| Pid::from_raw(id as i32)) {
+					Some(pid) => match kill_process(pid, Signal::TERM) {
+						Ok(()) => true.into_lua_multi(lua),
+						Err(e) => (false, Error::from(std::io::Error::from(e))).into_lua_multi(lua),
+					},
+					None => (false, Error::from(std::io::ErrorKind::InvalidInput)).into_lua_multi(lua),
+				}
+			}
+			#[cfg(not(unix))]
+			{
+				// Windows has no SIGTERM; start_kill (SIGKILL) is the only option.
+				match me.inner.start_kill() {
+					Ok(_) => true.into_lua_multi(lua),
+					Err(e) => (false, Error::from(e)).into_lua_multi(lua),
+				}
+			}
+		});
 
 		methods.add_method_mut("take_stdin", |lua, me, ()| match me.stdin.take() {
 			Some(stdin) => lua.create_any_userdata(stdin.into_inner())?.into_lua(lua),
