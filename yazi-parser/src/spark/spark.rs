@@ -155,10 +155,13 @@ pub enum Spark<'a> {
 	TasksInspect(crate::VoidForm),
 	TasksOpenShellCompat(crate::tasks::ProcessOpenForm),
 	TasksProcessOpen(crate::tasks::ProcessOpenForm),
+	TasksPause(crate::VoidForm),
 	TasksShow(crate::VoidForm),
 	TasksSpawn(crate::tasks::SpawnForm),
 	TasksOutput(crate::tasks::OutputForm),
 	TasksUpdateSucceed(crate::tasks::UpdateSucceedForm),
+	TasksResume(crate::VoidForm),
+	TasksRestart(crate::VoidForm),
 
 	// Which
 	WhichActivate(crate::which::ActivateForm),
@@ -360,10 +363,13 @@ impl<'a> IntoLua for Spark<'a> {
 			Self::TasksInspect(b) => b.into_lua(lua),
 			Self::TasksOpenShellCompat(b) => b.into_lua(lua),
 			Self::TasksProcessOpen(b) => b.into_lua(lua),
+			Self::TasksPause(b) => b.into_lua(lua),
 			Self::TasksShow(b) => b.into_lua(lua),
 			Self::TasksSpawn(b) => b.into_lua(lua),
 			Self::TasksOutput(b) => b.into_lua(lua),
 			Self::TasksUpdateSucceed(b) => b.into_lua(lua),
+			Self::TasksResume(b) => b.into_lua(lua),
+			Self::TasksRestart(b) => b.into_lua(lua),
 
 			// Which
 			Self::WhichActivate(b) => b.into_lua(lua),

@@ -1,1 +1,1 @@
-yazi_macro::mod_flat!(arrow cancel close inspect output process_open show spawn update_succeed);
+yazi_macro::mod_flat!(arrow cancel close inspect output pause process_open restart resume show spawn update_succeed);

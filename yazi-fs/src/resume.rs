@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fs, io::{self, Read, Seek, SeekFrom}, path::PathBuf, sync::atomic::Ordering, time::{SystemTime, UNIX_EPOCH}};
 
+use yazi_shared::url::UrlBuf;
+
 use crate::Xdg;
 
 const TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -117,6 +119,39 @@ impl Store {
 		}
 		self.save(&records)
 	}
+
+	/// Startup hygiene: drop TTL-expired records and delete their retained parts.
+	/// Best-effort and never fails startup; remote parts (not local paths) are left.
+	pub fn sweep(&self) {
+		let Ok(data) = fs::read_to_string(&self.path) else { return };
+		let now = now_secs();
+
+		let mut fresh = HashMap::new();
+		let mut stale_parts = Vec::new();
+		let mut expired = 0;
+		for record in data.lines().filter_map(Record::deserialize) {
+			if now.saturating_sub(record.ts) < TTL_SECS {
+				fresh.insert(record.to.clone(), record);
+			} else {
+				expired += 1;
+				if let Some(part) = record.part_url.as_deref() {
+					stale_parts.push(part.to_owned());
+				}
+			}
+		}
+		if expired == 0 {
+			return;
+		}
+
+		for part in &stale_parts {
+			if let Ok(url) = part.parse::<UrlBuf>()
+				&& let Ok(regular) = url.to_regular()
+			{
+				let _ = fs::remove_file(regular.to_string());
+			}
+		}
+		let _ = self.save(&fresh);
+	}
 }
 
 impl Default for Store {
@@ -128,6 +163,8 @@ pub fn load() -> HashMap<String, Record> { Store::default().load() }
 pub fn put(to: &str, record: Record) -> io::Result<()> { Store::default().put(to, record) }
 
 pub fn remove(to: &str) -> io::Result<()> { Store::default().remove(to) }
+
+pub fn sweep() { Store::default().sweep() }
 
 /// Whether a recorded partial can be resumed: the part is present at full length, the
 /// source signature is unchanged, and the bitmap is sized for the file. Pure — all
@@ -426,6 +463,54 @@ mod tests {
 
 		store.put("k", record("k", now)).unwrap();
 		assert!(!store.load().contains_key("old"), "rewrite drops the expired record");
+	}
+
+	// The restart actor's sequence: capture the part, then drop the record, so the
+	// reissued copier can't hit the stale checkpoint and the part is not orphaned.
+	#[test]
+	fn restart_drops_record_and_captures_part() {
+		let dir = TempDir::new("restart");
+		let store = Store::at(dir.0.join("resume"));
+		store.put("k", record("k", now_secs())).unwrap();
+
+		let part = store.load().get("k").and_then(|r| r.part_url.clone());
+		store.remove("k");
+
+		assert_eq!(part.as_deref(), Some("k.part"));
+		assert!(store.load().is_empty());
+	}
+
+	// Startup sweep: expired records are dropped and their retained parts deleted;
+	// fresh records and their parts are untouched.
+	#[test]
+	fn sweep_drops_expired_and_their_parts() {
+		let dir = TempDir::new("sweep");
+		let store = Store::at(dir.0.join("resume"));
+		let now = now_secs();
+
+		let expired_part = dir.0.join("expired.part");
+		std::fs::write(&expired_part, b"x").unwrap();
+		let fresh_part = dir.0.join("fresh.part");
+		std::fs::write(&fresh_part, b"x").unwrap();
+
+		// Seed via save(): put() seeds through load(), which already drops expired rows.
+		let mut records = HashMap::new();
+		let mut rec = record("expired", now.saturating_sub(TTL_SECS + 1));
+		rec.part_url = Some(expired_part.to_str().unwrap().to_owned());
+		records.insert("expired".to_owned(), rec);
+
+		let mut rec = record("fresh", now);
+		rec.part_url = Some(fresh_part.to_str().unwrap().to_owned());
+		records.insert("fresh".to_owned(), rec);
+		store.save(&records).unwrap();
+
+		store.sweep();
+
+		assert!(!expired_part.exists());
+		assert!(fresh_part.exists());
+		let loaded = store.load();
+		assert!(!loaded.contains_key("expired"));
+		assert!(loaded.contains_key("fresh"));
 	}
 
 	// T5: async probe — match and a 1-byte diff, mirroring the sync probe.

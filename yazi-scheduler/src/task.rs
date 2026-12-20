@@ -3,16 +3,17 @@ use std::ops::Deref;
 use tokio::sync::mpsc;
 use yazi_shared::{id::Id, scope::Scope};
 
-use crate::{Meter, TaskHandle, TaskIn, TaskProg, hook::HookIn};
+use crate::{Meter, ReissueIn, TaskHandle, TaskIn, TaskProg, hook::HookIn};
 
 #[derive(Debug)]
 pub struct Task {
-	pub(crate) handle: TaskHandle,
-	scope:             Scope,
-	pub title:         String,
-	pub(crate) prog:   TaskProg,
-	pub(crate) hook:   Option<HookIn>,
-	pub(crate) meter:  Meter,
+	pub(crate) handle:  TaskHandle,
+	scope:              Scope,
+	pub title:          String,
+	pub(crate) prog:    TaskProg,
+	pub(crate) hook:    Option<HookIn>,
+	pub(crate) meter:   Meter,
+	pub(crate) reissue: Option<ReissueIn>,
 
 	pub logs:   String,
 	pub logger: Option<mpsc::UnboundedSender<String>>,
@@ -25,7 +26,13 @@ impl Deref for Task {
 }
 
 impl Task {
-	pub(super) fn new(id: Id, scope: Scope, title: String, prog: TaskProg) -> Self {
+	pub(super) fn new(
+		id: Id,
+		scope: Scope,
+		title: String,
+		prog: TaskProg,
+		reissue: Option<ReissueIn>,
+	) -> Self {
 		Self {
 			handle: TaskHandle::new(id),
 			scope,
@@ -33,6 +40,7 @@ impl Task {
 			prog,
 			hook: None,
 			meter: Default::default(),
+			reissue,
 
 			logs: Default::default(),
 			logger: Default::default(),

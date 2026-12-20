@@ -3,7 +3,7 @@ use yazi_config::YAZI;
 use yazi_shared::id::{Id, Ids};
 
 use super::Task;
-use crate::{TaskHandle, TaskIn, TaskProg, hook::HookIn};
+use crate::{ReissueIn, TaskHandle, TaskIn, TaskProg, hook::HookIn};
 
 #[derive(Default)]
 pub struct Ongoing {
@@ -22,8 +22,16 @@ impl Ongoing {
 		let scope = r#in.scope().clone();
 		let title = r#in.set_id(id).title().into_owned();
 		let prog = T::Prog::default().into();
+		let reissue = if YAZI.tasks.partial_resume { r#in.reissue() } else { None };
 
-		self.inner.entry(id).insert(Task::new(id, scope, title, prog)).into_mut()
+		self.inner.entry(id).insert(Task::new(id, scope, title, prog, reissue)).into_mut()
+	}
+
+	/// Take the re-issue parameters out of a task before it is cancelled.
+	pub fn pause(&mut self, id: Id) -> Option<(String, ReissueIn)> {
+		let task = self.inner.get_mut(&id)?;
+		let reissue = task.reissue.take()?;
+		Some((task.title.clone(), reissue))
 	}
 
 	pub(super) fn cancel(&mut self, id: Id) -> Option<HookIn> {
@@ -90,4 +98,78 @@ impl Ongoing {
 
 	#[inline]
 	pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+	use yazi_shared::scope::Scope;
+
+	use super::*;
+	use crate::{TaskProg, file::{FileInCopy, FileProgCopy}, hook::HookInOutCopy};
+
+	fn mock_copy() -> FileInCopy {
+		FileInCopy {
+			id:     Id::ZERO,
+			from:   std::path::Path::new("/src/a").into(),
+			to:     std::path::Path::new("/dst/a").into(),
+			follow: false,
+			force:  false,
+			stat:   None,
+		}
+	}
+
+	#[test]
+	fn pause_takes_reissue_exactly_once() {
+		let mut ongoing = Ongoing::default();
+		let r#in = mock_copy();
+		let reissue = r#in.reissue();
+		assert!(reissue.is_some());
+
+		let id = Id(7);
+		ongoing.inner.insert(
+			id,
+			Task::new(
+				id,
+				Scope::default(),
+				"mock".to_owned(),
+				TaskProg::from(FileProgCopy::default()),
+				reissue,
+			),
+		);
+
+		assert!(ongoing.pause(id).is_some());
+		assert!(ongoing.pause(id).is_none());
+	}
+
+	#[test]
+	fn cancel_keeps_hooked_task_and_returns_hook() {
+		let mut ongoing = Ongoing::default();
+
+		let id = Id(1);
+		ongoing.inner.insert(
+			id,
+			Task::new(
+				id,
+				Scope::default(),
+				"plain".to_owned(),
+				TaskProg::from(FileProgCopy::default()),
+				None,
+			),
+		);
+		assert!(ongoing.cancel(id).is_none());
+		assert!(!ongoing.exists(id));
+
+		let id = Id(2);
+		let mut task = Task::new(
+			id,
+			Scope::default(),
+			"hooked".to_owned(),
+			TaskProg::from(FileProgCopy::default()),
+			None,
+		);
+		task.with_hook(HookInOutCopy::from(&mock_copy()));
+		ongoing.inner.insert(id, task);
+		assert!(ongoing.cancel(id).is_some());
+		assert!(ongoing.exists(id));
+	}
 }

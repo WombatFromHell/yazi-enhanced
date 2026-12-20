@@ -36,6 +36,16 @@ impl UserData for Tasks {
 			Ok(tbl)
 		});
 
+		fields.add_static_field("paused", |lua, me| {
+			let tbl = lua.create_table_with_capacity(me.paused.len(), 0)?;
+			for paused in &me.paused {
+				let t = lua.create_table()?;
+				t.set("title", paused.title.as_str())?;
+				tbl.raw_push(t)?;
+			}
+			Ok(tbl)
+		});
+
 		fields.add_cached_field("summary", |lua, me| lua.to_value_with(&me.summary, SER_OPT));
 	}
 }

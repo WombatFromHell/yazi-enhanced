@@ -16,9 +16,13 @@ impl Actor for Cancel {
 	fn act(cx: &mut Ctx, _: Self::Form) -> Result<Data> {
 		let tasks = &mut cx.tasks;
 
-		let id = tasks.scheduler.ongoing.lock().get_id(tasks.cursor);
-		if id.map(|id| tasks.scheduler.cancel(id, true)) != Some(true) {
-			succ!();
+		if tasks.cursor >= tasks.snaps.len() {
+			_ = tasks.paused.remove(tasks.cursor - tasks.snaps.len());
+		} else {
+			let id = tasks.scheduler.ongoing.lock().get_id(tasks.cursor);
+			if id.map(|id| tasks.scheduler.cancel(id, true)) != Some(true) {
+				succ!();
+			}
 		}
 
 		tasks.snaps = tasks.paginate();

@@ -44,6 +44,9 @@ async fn serve(events: yazi_shared::event::EventRx) -> anyhow::Result<()> {
 
 	yazi_config::setup()?;
 
+	// Startup hygiene: drop TTL-expired resume records and their retained parts.
+	yazi_fs::resume::sweep();
+
 	yazi_dds::serve();
 
 	yazi_plugin::setup().await?;

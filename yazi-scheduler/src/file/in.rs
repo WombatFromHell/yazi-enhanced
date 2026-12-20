@@ -8,7 +8,7 @@ use yazi_macro::ok_or_not_found;
 use yazi_shared::{id::Id, path::PathCow, scope::Scope, url::{UrlBuf, UrlLike}};
 use yazi_vfs::{VfsStat, engine};
 
-use crate::{TaskIn, custom::CustomIn, file::{FileProgCopy, FileProgDelete, FileProgDownload, FileProgHardlink, FileProgLink, FileProgMove, FileProgTrash, FileProgUpload, Traverse}};
+use crate::{ReissueIn, TaskIn, custom::CustomIn, file::{FileProgCopy, FileProgDelete, FileProgDownload, FileProgHardlink, FileProgLink, FileProgMove, FileProgTrash, FileProgUpload, Traverse}};
 
 #[derive(Debug)]
 pub(crate) enum FileIn {
@@ -150,6 +150,8 @@ impl TaskIn for FileInCopy {
 	fn title(&self) -> Cow<'_, str> {
 		format!("Copy {} to {}", self.from.display(), self.to.display()).into()
 	}
+
+	fn reissue(&self) -> Option<ReissueIn> { Some(ReissueIn::Copy(self.clone())) }
 }
 
 impl FileInCopy {
@@ -214,6 +216,8 @@ impl TaskIn for FileInMove {
 	fn title(&self) -> Cow<'_, str> {
 		format!("Move {} to {}", self.from.display(), self.to.display()).into()
 	}
+
+	fn reissue(&self) -> Option<ReissueIn> { Some(ReissueIn::Move(self.clone())) }
 }
 
 impl FileInMove {
@@ -390,7 +394,7 @@ impl TaskIn for FileInTrash {
 
 // --- Download
 #[derive(Clone, Debug)]
-pub(crate) struct FileInDownload {
+pub struct FileInDownload {
 	pub(crate) id:     Id,
 	pub(crate) target: UrlBuf,
 	pub(crate) stat:   Option<Stat>,
@@ -407,6 +411,8 @@ impl TaskIn for FileInDownload {
 	}
 
 	fn title(&self) -> Cow<'_, str> { format!("Download {}", self.target.display()).into() }
+
+	fn reissue(&self) -> Option<ReissueIn> { Some(ReissueIn::Download(self.clone())) }
 }
 
 // --- Upload

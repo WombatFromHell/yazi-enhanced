@@ -183,6 +183,9 @@ impl<'a> Executor<'a> {
 		on!(arrow);
 		on!(inspect);
 		on!(cancel);
+		on!(pause);
+		on!(resume);
+		on!(restart);
 		on!(process_open);
 
 		match action.name.as_ref() {

@@ -180,6 +180,10 @@ keymap = [
 
 	{ on = "<Enter>", run = "inspect", desc = "Inspect the task" },
 	{ on = "x",       run = "cancel",  desc = "Cancel the task" },
+	{ on = "C",       run = "cancel",  desc = "Cancel the task" },
+	{ on = "P",       run = "pause",   desc = "Pause the transfer" },
+	{ on = "r",       run = "resume",  desc = "Resume the transfer" },
+	{ on = "R",       run = "restart", desc = "Restart the transfer" },
 
 	# Help
 	{ on = "~",    run = "help", desc = "Open help" },

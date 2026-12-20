@@ -23,7 +23,12 @@ function Tasks:reflow() return { self } end
 
 function Tasks:redraw()
 	local elements = {}
-	for i, snap in ipairs(cx.tasks.snaps) do
+	local snaps = cx.tasks.snaps
+	local paused = cx.tasks.paused
+	local cursor = cx.tasks.cursor + 1
+	local n = #snaps
+
+	for i, snap in ipairs(snaps) do
 		local y = self._area.y + (i - 1) * 3
 		if y >= self._area.bottom then
 			break
@@ -53,7 +58,35 @@ function Tasks:redraw()
 		end
 	end
 
+	for i, paused in ipairs(paused) do
+		local y = self._area.y + n * 3 + (i - 1)
+		if y >= self._area.bottom then
+			break
+		end
+
+		elements[#elements + 1] = ui.Line({ "⏸ ", paused.title }):area(self._area { y = y, h = 1 })
+
+		if cursor == n + i then
+			elements[#elements] = elements[#elements]:style(th.tasks.hovered)
+		end
+	end
+
+	if n + #paused > 0 then
+		elements[#elements + 1] =
+			ui.Line(self:hint(cursor, n, #paused)):fg("gray"):area(self._area { y = self._area.bottom, h = 1 })
+	end
+
 	return elements
+end
+
+function Tasks:hint(cursor, n, np)
+	if cursor > n and cursor <= n + np then
+		return "r resume · R restart · C cancel"
+	elseif cursor <= n and cx.tasks.snaps[cursor].resumable then
+		return "C cancel · P pause"
+	else
+		return "C cancel · Esc close"
+	end
 end
 
 function Tasks:icon(snap)
