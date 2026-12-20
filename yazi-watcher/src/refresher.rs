@@ -45,7 +45,12 @@ impl Refresher {
 	fn handle(&self, op: Op, entries: &mut HashMap<UrlBuf, Entry>) {
 		match op {
 			Op::Sync(files) => {
-				for (_, mut entry) in entries.extract_if(|u, _| !files.contains(u)) {
+				// Keep busy local entries alive: their in-flight task feeds the folder's files,
+				// and dropping the entry would abort it, stranding the folder in "Loading".
+				// Virtual entries are safe to abort (their stub tasks never finish).
+				for (_, mut entry) in
+					entries.extract_if(|u, e| !files.contains(u) && (!e.busy.is_nz() || !u.auth().is_local()))
+				{
 					entry.flush_patches();
 				}
 				for file in files {
