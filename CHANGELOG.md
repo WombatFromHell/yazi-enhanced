@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
 - Random read/write for virtual file systems ([#4451])
 - Windows MSI installers for stable and nightly releases ([#4473])
 - Windows support for `fs.partitions()` ([#4402])
+- `Child:terminate()` Lua binding to SIGTERM a plugin's child process ([#])
+- Custom task progress reports speed and ETA in the task pane and statusbar ([#])
 
 ### Changed
 

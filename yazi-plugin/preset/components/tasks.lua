@@ -128,6 +128,10 @@ function Tasks:progress(snap)
 		failed = snap.failed or p.failed > 0
 	elseif p.kind == "Custom" and snap.percent then
 		label = string.format("%3d%%", math.floor(snap.percent))
+		if snap.speed and snap.speed > 0 then
+			local left = math.max(0, p.workload - p.processed) / snap.speed
+			label = string.format("%s - %d/s, %s left", label, snap.speed, ya.readable_duration(left))
+		end
 		count = string.format("%d/%d", p.succeeded, p.total)
 		count = p.failed == 0 and count or string.format("%s, %d failed", count, p.failed)
 		failed = snap.failed or p.failed > 0

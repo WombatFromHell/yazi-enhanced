@@ -105,7 +105,7 @@ mod tests {
 	use yazi_shared::scope::Scope;
 
 	use super::*;
-	use crate::{TaskProg, file::{FileInCopy, FileProgCopy}, hook::HookInOutCopy};
+	use crate::{TaskProg, TaskSummary, custom::{CustomOut, CustomProg}, file::{FileInCopy, FileProgCopy}, hook::HookInOutCopy};
 
 	fn mock_copy() -> FileInCopy {
 		FileInCopy {
@@ -171,5 +171,30 @@ mod tests {
 		ongoing.inner.insert(id, task);
 		assert!(ongoing.cancel(id).is_some());
 		assert!(ongoing.exists(id));
+	}
+
+	#[test]
+	fn custom_progress_feeds_transfer_and_percent() {
+		let mut ongoing = Ongoing::default();
+
+		let id = Id(3);
+		ongoing.inner.insert(
+			id,
+			Task::new(
+				id,
+				Scope::default(),
+				"custom".to_owned(),
+				TaskProg::Custom(CustomProg { progress: true, ..Default::default() }),
+				None,
+			),
+		);
+
+		CustomOut::Progress { total: 0, succeeded: 0, failed: 0, workload: 100, processed: 40 }
+			.reduce(ongoing.get_mut(id).unwrap());
+		ongoing.measure();
+
+		let task = ongoing.get_mut(id).unwrap();
+		assert_eq!(TaskSummary::from(task.prog).percent, Some(ordered_float::OrderedFloat(40.0)));
+		assert_eq!(task.prog.transfer(), Some((40, 100)));
 	}
 }
