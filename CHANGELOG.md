@@ -60,6 +60,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
 
 ### Fixed
 
+- Quitting mid-transfer no longer stalls on the CIFS writeback flush — the copier paces writes so the exit-time flush stays bounded ([#])
 - Tolerate non-conforming orphaned trash items on Linux ([#4343])
 - Allow for omitted fields in the DnD protocol ([#4467])
 - Compatibility with legacy Git symlinks in package cache ([#4319])

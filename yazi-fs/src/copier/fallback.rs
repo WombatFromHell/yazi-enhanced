@@ -23,6 +23,7 @@ impl Copier {
 
 	fn copy_buffered(&mut self, mut src: &File, mut dst: &File) -> io::Result<()> {
 		let mut buf = [0; 128 * 1024];
+		let mut synced = self.progress.written();
 
 		loop {
 			self.tx.ensure_open()?;
@@ -47,6 +48,7 @@ impl Copier {
 
 				remaining = &remaining[n..];
 				self.progress.advance(n, &self.tx);
+				self.pace(dst, &mut synced)?;
 			}
 		}
 	}

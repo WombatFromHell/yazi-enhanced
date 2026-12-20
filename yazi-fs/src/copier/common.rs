@@ -4,6 +4,10 @@ use yazi_shim::tokio::SenderExt;
 
 use super::Copier;
 
+/// Sync window for `pace`.
+#[cfg(all(unix, not(target_os = "macos")))]
+const PACE_WINDOW: u64 = 32 * 1024 * 1024;
+
 impl Copier {
 	pub(super) fn perm(&self, src: u32) -> u32 {
 		// Keep read/write/execute permissions and sticky; clear setuid, setgid, and filetype bits.
@@ -35,6 +39,21 @@ impl Copier {
 			ErrorKind::PermissionDenied | ErrorKind::Unsupported => Ok(()),
 			_ => Err(error),
 		}
+	}
+
+	/// Bounds the kernel's dirty-page backlog: network mounts (CIFS/NFS) flush dirty
+	/// pages on close, so an unpaced copy can leave gigabytes for the kernel to drain
+	/// at process exit — a 20–30s quit stall. Syncing each window keeps that backlog,
+	/// and any exit-time flush, chunk-sized. Filesystems that cannot sync skip pacing.
+	#[cfg(all(unix, not(target_os = "macos")))]
+	pub(super) fn pace(&self, dst: &File, synced: &mut u64) -> io::Result<()> {
+		let written = self.progress.written();
+		if written - *synced < PACE_WINDOW {
+			return Ok(());
+		}
+
+		*synced = written;
+		dst.sync_data().or_else(Self::skip_attrs)
 	}
 
 	pub(super) fn apply_perms<F>(&self, src: u32, cur: Option<u32>, set: F) -> io::Result<()>

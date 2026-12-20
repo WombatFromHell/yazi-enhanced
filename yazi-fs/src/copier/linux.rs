@@ -45,6 +45,7 @@ impl Copier {
 		}
 
 		let start = self.progress.written();
+		let mut synced = start;
 		loop {
 			self.tx.ensure_open()?;
 
@@ -56,7 +57,10 @@ impl Copier {
 
 			match result {
 				Ok(0) => return Ok(self.progress.written() > start),
-				Ok(n) => self.progress.advance(n, &self.tx),
+				Ok(n) => {
+					self.progress.advance(n, &self.tx);
+					self.pace(dst, &mut synced)?;
+				}
 				Err(e) if e == Errno::OVERFLOW => return Ok(false),
 				Err(e) if self.progress.written() == start && Self::copy_range_fallback(e, avail) => {
 					return Ok(false);
@@ -116,12 +120,16 @@ impl Copier {
 		}
 
 		let start = self.progress.written();
+		let mut synced = start;
 		loop {
 			self.tx.ensure_open()?;
 
 			match rustix::fs::sendfile(dst, src, None, COPY_CHUNK) {
 				Ok(0) => return Ok(true),
-				Ok(n) => self.progress.advance(n, &self.tx),
+				Ok(n) => {
+					self.progress.advance(n, &self.tx);
+					self.pace(dst, &mut synced)?;
+				}
 				Err(e) if e == Errno::OVERFLOW => return Ok(false),
 				Err(e) if self.progress.written() == start => match e {
 					Errno::NOSYS | Errno::PERM => {
@@ -138,6 +146,7 @@ impl Copier {
 
 	fn copy_buffered(&mut self, mut src: &File, mut dst: &File) -> io::Result<()> {
 		let mut buf = [0; 128 * 1024];
+		let mut synced = self.progress.written();
 
 		loop {
 			self.tx.ensure_open()?;
@@ -162,6 +171,7 @@ impl Copier {
 
 				remaining = &remaining[n..];
 				self.progress.advance(n, &self.tx);
+				self.pace(dst, &mut synced)?;
 			}
 		}
 	}
