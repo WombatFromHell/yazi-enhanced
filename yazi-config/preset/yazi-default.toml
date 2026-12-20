@@ -101,7 +101,7 @@ process_workers  = 5
 image_alloc      = 536870912  # 512MB
 image_bound      = [ 10000, 10000 ]
 suppress_preload = false
-partial_resume   = false  # Opt-in: resume interrupted copies/moves from recorded progress
+partial_resume   = true  # Opt-out: resume interrupted copies/moves from recorded progress; set false to disable
 
 [plugin]
 fetchers = [
@@ -248,6 +248,10 @@ quit_offset = [ 0, 0, 50, 15 ]
 open_title  = "Open with:"
 open_origin = "hovered"
 open_offset = [ 0, 1, 50, 7 ]
+
+checkpoint_title  = "Checkpointed transfer:"
+checkpoint_origin = "hovered"
+checkpoint_offset = [ 0, 1, 50, 7 ]
 
 [which]
 sort_by      	 = "none"

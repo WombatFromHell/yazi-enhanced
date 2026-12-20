@@ -102,7 +102,12 @@ impl Copier {
 			&& record.offset <= src.len()
 			&& record.src_len == src.len()
 			&& (record.src_len, record.src_mtime) == sig
-			&& dst_len == record.offset;
+			// A destination at or beyond the recorded offset is resumable: the tail past
+			// the offset is source-identical data the sequential copy rewrites, and the
+			// prefix is still probed below. Tolerates shutdown snapshots taken a beat
+			// before the copier stops writing; a longer-than-source destination is not.
+			&& dst_len >= record.offset
+			&& dst_len <= src.len();
 
 		if !valid {
 			let _ = crate::resume::remove(&key);
@@ -134,7 +139,7 @@ impl Copier {
 		offset
 	}
 
-	/// Record management around one copy attempt (opt-in): success clears the record;
+	/// Record management around one copy attempt: success clears the record;
 	/// an interrupt stores the true written offset — for the legacy copier the
 	/// destination itself is the partial.
 	pub(super) fn record_result(&self, result: &io::Result<()>) {

@@ -1,12 +1,12 @@
-use std::{mem, ops::Deref, sync::Arc, time::Duration};
+use std::{fs, mem, ops::Deref, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
 use tokio::task::JoinHandle;
 use yazi_config::YAZI;
-use yazi_fs::{FsHash64, files::Files};
+use yazi_fs::{FsHash64, files::Files, resume};
 use yazi_shared::{Throttle, id::Id, scope::Scope, url::{UrlBuf, UrlLike}};
 
-use crate::{Behavior, LOW, NORMAL, Task, TaskHandle, TaskIn, TaskProg, Worker, custom::{CustomIn, CustomOut, CustomPool}, fetch::FetchInFetch, file::{FileInCopy, FileInDelete, FileInDownload, FileInHardlink, FileInLink, FileInMove, FileInTrash, FileInUpload, FileOutCopy, FileOutDownload, FileOutHardlink, FileOutMove, FileOutUpload}, hook::{HookIn, HookInDelete, HookInDownload, HookInFetch, HookInPreload, HookInTrash, HookInUpload}, plugin::PluginInEntry, preload::PreloadInPreload, process::{ProcessIn, ProcessInBg, ProcessInBlock, ProcessInOrphan, ShellOpt}, size::SizeIn};
+use crate::{Behavior, LOW, NORMAL, ReissueIn, Task, TaskHandle, TaskIn, TaskProg, Worker, custom::{CustomIn, CustomOut, CustomPool}, fetch::FetchInFetch, file::{FileInCopy, FileInDelete, FileInDownload, FileInHardlink, FileInLink, FileInMove, FileInTrash, FileInUpload, FileOutCopy, FileOutDownload, FileOutHardlink, FileOutMove, FileOutUpload}, hook::{HookIn, HookInDelete, HookInDownload, HookInFetch, HookInPreload, HookInTrash, HookInUpload}, plugin::PluginInEntry, preload::PreloadInPreload, process::{ProcessIn, ProcessInBg, ProcessInBlock, ProcessInOrphan, ShellOpt}, size::SizeIn};
 
 pub struct Scheduler {
 	worker:       Worker,
@@ -52,8 +52,48 @@ impl Scheduler {
 	}
 
 	pub fn shutdown(&self) {
+		self.record_checkpoints();
+
 		for handle in &self.handles {
 			handle.abort();
+		}
+	}
+
+	/// Persist resume records for in-flight local copies/moves so quitting mid-transfer
+	/// leaves a checkpoint a later paste can offer to resume. Mirrors the legacy copier's
+	/// interrupt record; the offset is the destination's current length (for the legacy
+	/// copier the destination itself is the partial), which is what resume validation
+	/// compares against. Tasks whose copy leg already completed (destination at full
+	/// length) are left alone — their CopyDone record takes precedence.
+	fn record_checkpoints(&self) {
+		let ongoing = self.ongoing.lock();
+
+		for task in ongoing.values() {
+			let (from, to) = match &task.reissue {
+				Some(ReissueIn::Copy(r#in)) => (&r#in.from, &r#in.to),
+				Some(ReissueIn::Move(r#in)) => (&r#in.from, &r#in.to),
+				_ => continue,
+			};
+
+			let (Some(src_path), Some(dst_path)) = (from.as_local(), to.as_local()) else { continue };
+			let Some(src) = fs::metadata(src_path).ok() else { continue };
+			let Some(dst) = fs::metadata(dst_path).ok() else { continue };
+			if !src.is_file() || dst.len() == 0 || dst.len() >= src.len() {
+				continue;
+			}
+
+			let (src_len, src_mtime) = resume::sig_from_metadata(&src);
+			let key = dst_path.to_string_lossy().into_owned();
+			let _ = resume::put(&key, resume::Record {
+				to: key.clone(),
+				part_url: None,
+				offset: dst.len(),
+				bitmap: None,
+				src_len,
+				src_mtime,
+				ts: resume::now_secs(),
+				done: false,
+			});
 		}
 	}
 

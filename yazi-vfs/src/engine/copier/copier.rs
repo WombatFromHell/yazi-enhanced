@@ -134,7 +134,7 @@ where
 		}
 	}
 
-	/// Opt-in resume: adopt the retained partial for this destination when its record
+	/// Resume: adopt the retained partial for this destination when its record
 	/// validates; anything unusable is discarded (part + record) so the fresh copy
 	/// starts clean. Never fails the transfer — worst case is a full copy.
 	async fn resume(&self, stat: &Stat) -> Option<Successor> {

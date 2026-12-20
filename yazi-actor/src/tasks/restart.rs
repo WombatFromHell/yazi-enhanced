@@ -26,24 +26,27 @@ impl Actor for Restart {
 
 		let paused = tasks.paused.remove(idx);
 		let key = paused.reissue.destination().to_string();
-
-		// Capture the part, then drop the record before re-issuing: the reissued copier
-		// must not hit the stale checkpoint, and the orphaned part is cleaned up after.
-		let part = resume::load()
-			.get(&key)
-			.and_then(|r| r.part_url.as_deref())
-			.and_then(|p| p.parse::<UrlBuf>().ok());
-		let _ = resume::remove(&key);
-		if let Some(part) = part {
-			tokio::spawn(async move {
-				_ = engine::remove_file(part).await;
-			});
-		}
+		drop_checkpoint(&key);
 
 		paused.reissue.reissue(&tasks.scheduler);
 
 		tasks.snaps = tasks.paginate();
 		act!(tasks:arrow, cx)?;
 		succ!(render!());
+	}
+}
+
+/// Capture the retained part, then drop the record: a reissued copier must not hit the
+/// stale checkpoint, and the orphaned part is cleaned up after.
+pub fn drop_checkpoint(key: &str) {
+	let part = resume::load()
+		.get(key)
+		.and_then(|r| r.part_url.as_deref())
+		.and_then(|p| p.parse::<UrlBuf>().ok());
+	let _ = resume::remove(key);
+	if let Some(part) = part {
+		tokio::spawn(async move {
+			_ = engine::remove_file(part).await;
+		});
 	}
 }

@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
 
 ### Added
 
-- Resumable partial copies and moves, opt-in via `tasks.partial_resume` ([#])
+- Resumable partial copies and moves, with a Resume / Restart / Cancel prompt when pasting onto a partially copied destination; opt out via `tasks.partial_resume = false` ([#])
 - Compress files ([#4477])
 - Rclone integration ([#4383])
 - Archive extraction progress ([#4431])

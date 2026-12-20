@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs, io::{self, Read, Seek, SeekFrom}, path::PathBuf, sync::atomic::Ordering, time::{SystemTime, UNIX_EPOCH}};
 
-use yazi_shared::url::UrlBuf;
+use yazi_shared::url::{UrlBuf, UrlLike};
 
 use crate::Xdg;
 
@@ -159,6 +159,15 @@ impl Default for Store {
 }
 
 pub fn load() -> HashMap<String, Record> { Store::default().load() }
+
+/// Whether a partial-copy checkpoint exists for `to`: a live record that is not a
+/// CopyDone (move delete-leg) marker. PARTIAL_RESUME gating stays with callers.
+pub fn has_checkpoint(to: &str) -> bool { load().get(to).is_some_and(|r| !r.done) }
+
+/// Record key for a local destination URL — the same derivation the copiers use.
+pub fn key_of(to: &impl UrlLike) -> Option<String> {
+	to.as_local().map(|p| p.to_string_lossy().into_owned())
+}
 
 pub fn put(to: &str, record: Record) -> io::Result<()> { Store::default().put(to, record) }
 
